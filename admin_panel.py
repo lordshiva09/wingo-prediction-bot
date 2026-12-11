@@ -139,11 +139,19 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lines.append("\n⏳ **Next Scheduled Triggers:**")
     if jobs:
-        valid_jobs = [j for j in jobs if j.next_t]
+        valid_jobs = []
+        for j in jobs:
+            try:
+                if j.next_t:
+                    valid_jobs.append(j)
+            except AttributeError:
+                pass
         valid_jobs.sort(key=lambda x: x.next_t)
         for j in valid_jobs[:6]:
             next_run_str = j.next_t.astimezone(IST).strftime("%d-%b %I:%M %p")
             lines.append(f"• `{j.name}`: **{next_run_str}**")
+        if not valid_jobs:
+            lines.append("• Scheduler starting...")
     else:
         lines.append("• No jobs currently queued.")
 
@@ -158,7 +166,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("🔄 Refresh Status", callback_data="btn_status")
         ]
     ]
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def set_times_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -245,37 +253,38 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def preview_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    msg = update.effective_message
     config = load_config()
     if not is_admin(user_id, config):
         return
 
-    await update.message.reply_text("🔍 **1. Pre-Session Post (30 Min Pehle Jayega):**", parse_mode="Markdown")
-    await send_custom_post(context.bot, user_id, config.get("pre_post"))
+    await msg.reply_text("🔍 **1. Pre-Session Post (30 Min Pehle Jayega):**", parse_mode="Markdown")
+    await send_custom_post(context.bot, msg.chat_id, config.get("pre_post"))
 
-    await update.message.reply_text("🔍 **2. Post-Session Post (Session Khatam Hone Ke Baad Jayega):**", parse_mode="Markdown")
-    await send_custom_post(context.bot, user_id, config.get("post_post"))
+    await msg.reply_text("🔍 **2. Post-Session Post (Session Khatam Hone Ke Baad Jayega):**", parse_mode="Markdown")
+    await send_custom_post(context.bot, msg.chat_id, config.get("post_post"))
 
     stickers = config.get("stickers", {})
     win_stk = stickers.get("win_sticker_id")
     loss_stk = stickers.get("loss_sticker_id")
 
-    await update.message.reply_text("🔍 **3. WIN Sticker (80% Chance):**", parse_mode="Markdown")
+    await msg.reply_text("🔍 **3. WIN Sticker (80% Chance):**", parse_mode="Markdown")
     if win_stk:
         try:
-            await context.bot.send_sticker(chat_id=user_id, sticker=win_stk)
+            await context.bot.send_sticker(chat_id=msg.chat_id, sticker=win_stk)
         except Exception:
-            await update.message.reply_text("⚠️ Win sticker ID invalid hai.")
+            await msg.reply_text("⚠️ Win sticker ID invalid hai.")
     else:
-        await update.message.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
+        await msg.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
 
-    await update.message.reply_text("🔍 **4. LOSS Sticker (20% Chance):**", parse_mode="Markdown")
+    await msg.reply_text("🔍 **4. LOSS Sticker (20% Chance):**", parse_mode="Markdown")
     if loss_stk:
         try:
-            await context.bot.send_sticker(chat_id=user_id, sticker=loss_stk)
+            await context.bot.send_sticker(chat_id=msg.chat_id, sticker=loss_stk)
         except Exception:
-            await update.message.reply_text("⚠️ Loss sticker ID invalid hai.")
+            await msg.reply_text("⚠️ Loss sticker ID invalid hai.")
     else:
-        await update.message.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
+        await msg.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
 
 
 async def set_prepost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -529,7 +538,7 @@ async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     channels = config.get("channels", [])
     if not channels:
-        await update.message.reply_text("Koi channel configure nahi hai. `/addchannel` se naya channel jodein.")
+        await update.effective_message.reply_text("Koi channel configure nahi hai. `/addchannel` se naya channel jodein.")
         return
 
     lines = ["📋 **Configured Channels List:**\n"]
@@ -762,30 +771,6 @@ async def render_channel_menu(query, ch_idx: int, config: dict):
         ]
     ]
     await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
-    user_id = update.effective_user.id
-    config = load_config()
-    if not is_admin(user_id, config):
-        return
-
-    if len(context.args) < 2:
-        await update.message.reply_text("⚠️ Format: `/setround <channel_id> <round_number>`", parse_mode="Markdown")
-        return
-
-    channel_id = context.args[0].strip()
-    try:
-        new_round = int(context.args[1])
-    except ValueError:
-        await update.message.reply_text("⚠️ Round number valid digit hona chahiye.")
-        return
-
-    ch = find_channel(config.get("channels", []), channel_id)
-    if not ch:
-        await update.message.reply_text(f"❌ Channel `{channel_id}` nahi mila.", parse_mode="Markdown")
-        return
-
-    ch["current_round"] = new_round
-    save_config(config)
-    await update.message.reply_text(f"🎯 Channel `{channel_id}` ka round number set kar diya gaya: **{new_round}**", parse_mode="Markdown")
 
 
 async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

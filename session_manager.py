@@ -2,6 +2,7 @@ import asyncio
 import random
 import logging
 from typing import Set
+from telegram.error import BadRequest
 from pattern_engine import format_prediction_message
 from config import save_config, load_config
 
@@ -79,12 +80,20 @@ async def send_custom_post(bot, chat_id: str, post_data: dict):
     post_type = post_data.get("type", "text")
     try:
         if post_type == "photo" and post_data.get("file_id"):
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=post_data["file_id"],
-                caption=post_data.get("caption") or "",
-                parse_mode="Markdown"
-            )
+            caption = post_data.get("caption") or ""
+            try:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=post_data["file_id"],
+                    caption=caption,
+                    parse_mode="Markdown"
+                )
+            except BadRequest:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=post_data["file_id"],
+                    caption=caption
+                )
         elif post_type == "sticker" and post_data.get("file_id"):
             await bot.send_sticker(
                 chat_id=chat_id,
@@ -93,11 +102,17 @@ async def send_custom_post(bot, chat_id: str, post_data: dict):
         else:
             text = post_data.get("text", "")
             if text:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    parse_mode="Markdown"
-                )
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        parse_mode="Markdown"
+                    )
+                except BadRequest:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=text
+                    )
     except Exception as e:
         logger.error(f"Error sending custom post to {chat_id}: {e}")
 
@@ -165,15 +180,23 @@ async def run_channel_session(bot, channel_cfg: dict, config: dict):
 
     try:
         for r_idx in range(1, rounds_count + 1):
-            # Reload fresh settings before each round
+            # Reload fresh settings before each round so live edits aren't lost
             live_cfg = load_config()
-            eff_live = get_effective_channel_settings(channel_cfg, live_cfg)
+            live_ch = next(
+                (c for c in live_cfg.get("channels", []) if str(c.get("channel_id")) == channel_id),
+                channel_cfg
+            )
+            eff_live = get_effective_channel_settings(live_ch, live_cfg)
             stickers_cfg = eff_live["stickers"]
+            win_rate = eff_live["win_rate"]
+            round_wait = eff_live["round_wait"]
+            next_delay = eff_live["next_delay"]
 
             # 1. Format and send prediction message
-            pred_text, round_sent = format_prediction_message(channel_cfg)
-            await bot.send_message(chat_id=channel_cfg["channel_id"], text=pred_text)
-            save_config(config)
+            pred_text, round_sent = format_prediction_message(live_ch)
+            await bot.send_message(chat_id=live_ch["channel_id"], text=pred_text)
+            channel_cfg["current_round"] = live_ch["current_round"]
+            save_config(live_cfg)
             logger.info(f"[{channel_id}] Round {r_idx}/{rounds_count} (Period #{round_sent}) prediction sent.")
 
             # 2. Wait for round duration (e.g. 30 seconds for Wingo 30s)

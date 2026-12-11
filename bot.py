@@ -124,6 +124,12 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"WINGO 30 SEC Prediction Bot is Running 24/7!")
 
+    def do_HEAD(self):
+        # UptimeRobot and cloud probes often send HEAD requests; without this, BaseHTTPRequestHandler returns 501.
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -140,20 +146,8 @@ def start_health_server():
         logger.warning(f"Could not bind health check server on port {port}: {e}")
 
 
-def main():
-    start_health_server()
-    config = load_config()
-    token = config.get("bot_token", "").strip()
-
-    if not token or token == "YOUR_BOT_TOKEN_HERE":
-        print("\n" + "="*65)
-        print("⚠️ ERROR: Telegram Bot Token set nahi hai!")
-        print("Kripya 'config.json' file me apna bot token dalein:")
-        print("Example: \"bot_token\": \"7123456789:AAHxyz...\"")
-        print("="*65 + "\n")
-        sys.exit(1)
-
-    print("🚀 Initializing WINGO 30 SEC Prediction Master Bot...")
+def build_application(token: str):
+    """Builds and configures a fresh Telegram Application instance."""
     app = (
         ApplicationBuilder()
         .token(token)
@@ -207,9 +201,28 @@ def main():
         logger.error("Unhandled bot exception:", exc_info=err)
 
     app.add_error_handler(global_error_handler)
+    return app
 
+
+def main():
+    start_health_server()
+    config = load_config()
+    token = config.get("bot_token", "").strip()
+
+    if not token or token == "YOUR_BOT_TOKEN_HERE":
+        print("\n" + "="*65)
+        print("⚠️ ERROR: Telegram Bot Token set nahi hai!")
+        print("Kripya 'config.json' file me apna bot token dalein:")
+        print("Example: \"bot_token\": \"7123456789:AAHxyz...\"")
+        print("="*65 + "\n")
+        sys.exit(1)
+
+    print("🚀 Initializing WINGO 30 SEC Prediction Master Bot...")
     print("✅ Bot is online and listening for commands! Press Ctrl+C to stop.")
     while True:
+        # Rebuild Application and event loop per attempt because run_polling closes the loop on exit.
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        app = build_application(token)
         try:
             app.run_polling(drop_pending_updates=True, bootstrap_retries=10)
             break

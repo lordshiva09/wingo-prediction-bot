@@ -1,3 +1,2 @@
-python-telegram-bot>=22.0
-apscheduler>=3.10
+python-telegram-bot[job-queue]>=22.0
 tzdata
