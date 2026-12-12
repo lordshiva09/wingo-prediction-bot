@@ -39,7 +39,8 @@ DEFAULT_CONFIG = {
     "stickers": {
         "win_sticker_id": "CAACAgIAAxUAAWsCbGral9rywpD9GM1ir-76tYZEAAIbAAPANk8Tfb2Kg8tETWo9BA",
         "loss_sticker_id": "CAACAgIAAxUAAWsCbGo0r89aZy9vpey3_xIr1IqaAAIOAAPANk8TI1cURIdu1mU9BA"
-    }
+    },
+    "auto_posts": []
 }
 
 def load_config():

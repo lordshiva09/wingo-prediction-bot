@@ -18,7 +18,7 @@ from telegram.ext import (
     filters
 )
 from config import load_config
-from session_manager import broadcast_pre_session, broadcast_session
+from session_manager import broadcast_pre_session, broadcast_session, broadcast_autopost
 from admin_panel import (
     start_command,
     myid_command,
@@ -38,6 +38,9 @@ from admin_panel import (
     set_postpost_command,
     set_winsticker_command,
     set_losssticker_command,
+    autopost_command,
+    editpost_command,
+    editposts_command,
     cancel_command,
     start_session_command,
     send_prepost_command,
@@ -71,13 +74,29 @@ async def daily_session_callback(context):
     await broadcast_session(context.bot, config)
 
 
+async def daily_autopost_callback(context):
+    job_data = getattr(context.job, "data", None) or {}
+    ap_id = job_data.get("autopost_id")
+    if ap_id is None:
+        return
+    config = load_config()
+    ap_item = next((a for a in config.get("auto_posts", []) if a.get("id") == ap_id), None)
+    if not ap_item or not ap_item.get("is_active", True):
+        return
+    logger.info(f"Executing scheduled AUTO-POST #{ap_id} ({ap_item.get('name', 'Post')})...")
+    await broadcast_autopost(context.bot, config, ap_item)
+
+
 def schedule_all_daily_jobs(job_queue, config: dict):
-    """Schedules pre-posts and sessions for all configured times in session_times."""
+    """Schedules pre-posts, sessions, and custom auto-posts for all configured IST times."""
     if not job_queue:
         return
 
-    # Remove existing daily jobs
-    existing = [j for j in job_queue.jobs() if j.name and j.name.startswith("daily_")]
+    # Remove existing daily and autopost jobs
+    existing = [
+        j for j in job_queue.jobs()
+        if j.name and (j.name.startswith("daily_") or j.name.startswith("autopost_"))
+    ]
     for j in existing:
         j.schedule_removal()
 
@@ -109,6 +128,26 @@ def schedule_all_daily_jobs(job_queue, config: dict):
             logger.info(f"Scheduled Daily Session at {sess_time.strftime('%I:%M %p')} IST (Pre-post at {pre_time.strftime('%I:%M %p')} IST)")
         except Exception as e:
             logger.error(f"Error scheduling time {t_str}: {e}")
+
+    # Schedule configured Auto-Posts
+    for ap in config.get("auto_posts", []):
+        if not ap.get("is_active", True):
+            continue
+        ap_id = ap.get("id")
+        for t_str in ap.get("times", []):
+            try:
+                parts = t_str.strip().split(":")
+                h, m = int(parts[0]), int(parts[1])
+                ap_time = datetime.time(hour=h, minute=m, tzinfo=IST)
+                job_queue.run_daily(
+                    daily_autopost_callback,
+                    time=ap_time,
+                    data={"autopost_id": ap_id},
+                    name=f"autopost_{ap_id}_{h:02d}_{m:02d}"
+                )
+                logger.info(f"Scheduled Auto-Post #{ap_id} at {ap_time.strftime('%I:%M %p')} IST")
+            except Exception as e:
+                logger.error(f"Error scheduling autopost #{ap_id} time {t_str}: {e}")
 
 
 async def post_init(application):
@@ -168,6 +207,9 @@ def build_application(token: str):
     app.add_handler(CommandHandler("setpostpost", set_postpost_command))
     app.add_handler(CommandHandler("setwinsticker", set_winsticker_command))
     app.add_handler(CommandHandler("setlosssticker", set_losssticker_command))
+    app.add_handler(CommandHandler(["autopost", "autoposts"], autopost_command))
+    app.add_handler(CommandHandler(["editpost", "editlink"], editpost_command))
+    app.add_handler(CommandHandler(["editposts", "editmultiposts", "bulkedit"], editposts_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
 
     # Session Execution & Testing

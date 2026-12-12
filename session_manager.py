@@ -73,48 +73,41 @@ def format_scorecard_message(channel_cfg: dict, wins: int, losses: int, total: i
 
 
 async def send_custom_post(bot, chat_id: str, post_data: dict):
-    """Sends a configured text, photo, or sticker post to a channel."""
+    """Sends a configured text, photo, video, animation, document, or sticker post to a chat/channel."""
     if not post_data:
-        return
+        return None
 
     post_type = post_data.get("type", "text")
+    caption = post_data.get("caption") or ""
+    file_id = post_data.get("file_id")
+
+    async def _send_with_markdown_fallback(sender, **kwargs):
+        try:
+            return await sender(parse_mode="Markdown", **kwargs)
+        except BadRequest as err:
+            err_l = str(err).lower()
+            if "parse" in err_l or "entit" in err_l:
+                return await sender(**kwargs)
+            raise
+
     try:
-        if post_type == "photo" and post_data.get("file_id"):
-            caption = post_data.get("caption") or ""
-            try:
-                await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=post_data["file_id"],
-                    caption=caption,
-                    parse_mode="Markdown"
-                )
-            except BadRequest:
-                await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=post_data["file_id"],
-                    caption=caption
-                )
-        elif post_type == "sticker" and post_data.get("file_id"):
-            await bot.send_sticker(
-                chat_id=chat_id,
-                sticker=post_data["file_id"]
-            )
+        if post_type == "photo" and file_id:
+            return await _send_with_markdown_fallback(bot.send_photo, chat_id=chat_id, photo=file_id, caption=caption)
+        elif post_type == "video" and file_id:
+            return await _send_with_markdown_fallback(bot.send_video, chat_id=chat_id, video=file_id, caption=caption)
+        elif post_type == "animation" and file_id:
+            return await _send_with_markdown_fallback(bot.send_animation, chat_id=chat_id, animation=file_id, caption=caption)
+        elif post_type == "document" and file_id:
+            return await _send_with_markdown_fallback(bot.send_document, chat_id=chat_id, document=file_id, caption=caption)
+        elif post_type == "sticker" and file_id:
+            return await bot.send_sticker(chat_id=chat_id, sticker=file_id)
         else:
             text = post_data.get("text", "")
             if text:
-                try:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=text,
-                        parse_mode="Markdown"
-                    )
-                except BadRequest:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=text
-                    )
+                return await _send_with_markdown_fallback(bot.send_message, chat_id=chat_id, text=text)
     except Exception as e:
         logger.error(f"Error sending custom post to {chat_id}: {e}")
+    return None
 
 
 async def send_result_sticker(bot, chat_id: str, is_win: bool, round_num: int, stickers_cfg: dict):
@@ -271,3 +264,32 @@ async def broadcast_session(bot, config: dict):
 
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def broadcast_autopost(bot, config: dict, autopost_item: dict) -> list:
+    """Broadcasts a scheduled or manual auto-post item to its target active channels."""
+    if not autopost_item:
+        return []
+
+    channels = config.get("channels", [])
+    target_ids = {str(cid).strip().lower() for cid in (autopost_item.get("channels") or [])}
+    sent_results = []
+
+    for ch in channels:
+        if not ch.get("is_active", True):
+            continue
+        cid = str(ch.get("channel_id"))
+        if target_ids and cid.strip().lower() not in target_ids:
+            continue
+
+        msg = await send_custom_post(bot, ch["channel_id"], autopost_item)
+        if msg:
+            if getattr(msg, "chat", None) and getattr(msg.chat, "username", None):
+                link = f"https://t.me/{msg.chat.username}/{msg.message_id}"
+            elif cid.startswith("-100"):
+                link = f"https://t.me/c/{cid[4:]}/{msg.message_id}"
+            else:
+                link = f"{cid}/{msg.message_id}"
+            sent_results.append({"channel_id": cid, "message_id": msg.message_id, "link": link})
+
+    return sent_results

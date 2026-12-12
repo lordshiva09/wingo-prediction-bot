@@ -1,22 +1,34 @@
+import html
 import logging
 import datetime
 import zoneinfo
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageOriginChannel
 from telegram.ext import ContextTypes
 from config import load_config, save_config
 from session_manager import (
     run_channel_session,
     send_custom_post,
-    send_result_sticker
+    send_result_sticker,
+    broadcast_autopost
+)
+from post_editor import (
+    parse_telegram_post_links,
+    extract_urls_from_snapshot,
+    replace_with_entities,
+    fetch_post_snapshot,
+    apply_post_edit,
+    replace_in_saved_config_posts
 )
 
 logger = logging.getLogger("AdminPanel")
 IST = zoneinfo.ZoneInfo("Asia/Kolkata")
 
-# Admin waiting state tracking: user_id -> "waiting_for_prepost" | "waiting_for_postpost" | "waiting_for_winsticker" | "waiting_for_losssticker"
+# Admin waiting state tracking
 _admin_waiting_state = {}
 _temp_sticker_cache = {}
 _temp_post_cache = {}
+_autopost_draft = {}
+_editpost_sessions = {}
 
 def is_admin(user_id: int, config: dict) -> bool:
     admin_ids = config.get("admin_ids", [])
@@ -34,11 +46,32 @@ def find_channel(channels: list, channel_id: str):
     return None
 
 def extract_message_data(message) -> dict:
-    """Extracts text, photo, or sticker data from a message object."""
+    """Extracts text, photo, video, animation, document, or sticker data from a message object."""
     if message.photo:
         return {
             "type": "photo",
             "file_id": message.photo[-1].file_id,
+            "caption": message.caption or "",
+            "text": None
+        }
+    elif message.video:
+        return {
+            "type": "video",
+            "file_id": message.video.file_id,
+            "caption": message.caption or "",
+            "text": None
+        }
+    elif message.animation:
+        return {
+            "type": "animation",
+            "file_id": message.animation.file_id,
+            "caption": message.caption or "",
+            "text": None
+        }
+    elif message.document:
+        return {
+            "type": "document",
+            "file_id": message.document.file_id,
             "caption": message.caption or "",
             "text": None
         }
@@ -58,6 +91,71 @@ def extract_message_data(message) -> dict:
         }
 
 
+def parse_times_tokens(tokens: list) -> tuple:
+    """Parses HH:MM tokens into sorted unique ['11:00', ...] list or returns (None, error_msg)."""
+    parsed = []
+    for arg in tokens:
+        t_clean = str(arg).replace(",", " ").strip()
+        for t in t_clean.split():
+            try:
+                parts = t.split(":")
+                if len(parts) != 2:
+                    return None, f"⚠️ Invalid format: `{t}`. Format HH:MM hona chahiye."
+                h, m = int(parts[0]), int(parts[1])
+                if 0 <= h < 24 and 0 <= m < 60:
+                    parsed.append(f"{h:02d}:{m:02d}")
+                else:
+                    return None, f"⚠️ Invalid time: `{t}`. Hours 0-23 aur Minutes 0-59 hone chahiye."
+            except Exception:
+                return None, f"⚠️ Invalid format: `{t}`. Format HH:MM hona chahiye."
+    if not parsed:
+        return None, "⚠️ Koi valid time nahi mila."
+    return sorted(list(set(parsed))), None
+
+
+def _reschedule_jobs(job_queue, config: dict):
+    from bot import schedule_all_daily_jobs
+    schedule_all_daily_jobs(job_queue, config)
+
+
+def _post_preview_label(post_obj: dict, max_len: int = 42) -> str:
+    ptype = post_obj.get("type", "text")
+    raw = post_obj.get("text") or post_obj.get("caption") or f"[{ptype.upper()}]"
+    clean = " ".join(str(raw).split())
+    return (clean[:max_len] + "...") if len(clean) > max_len else clean
+
+
+def _next_autopost_id(config: dict) -> int:
+    existing = [int(a.get("id", 0)) for a in config.get("auto_posts", [])]
+    return (max(existing) + 1) if existing else 1
+
+
+def _split_replace_pair(raw_text: str):
+    """Parses `old => new`, `old -> new`, or `old | new` into (old_str, new_str)."""
+    for sep in ("=>", "->", "|"):
+        if sep in raw_text:
+            left, right = raw_text.split(sep, 1)
+            old_s, new_s = left.strip(), right.strip()
+            if old_s:
+                return old_s, new_s
+    return None, None
+
+
+def _extract_post_refs_from_message(msg) -> list:
+    """Extracts channel post refs from pasted t.me links OR forwarded channel posts."""
+    links = parse_telegram_post_links(msg.text or msg.caption or "")
+    origin = getattr(msg, "forward_origin", None)
+    if isinstance(origin, MessageOriginChannel) and getattr(origin, "chat", None):
+        cid = str(origin.chat.id)
+        mid = int(origin.message_id)
+        username = getattr(origin.chat, "username", None)
+        url = f"https://t.me/{username}/{mid}" if username else f"https://t.me/c/{cid[4:] if cid.startswith('-100') else cid}/{mid}"
+        label = f"@{username}/{mid}" if username else f"{cid}/{mid}"
+        if not any(str(l["chat_id"]).lower() == cid.lower() and l["message_id"] == mid for l in links):
+            links.append({"chat_id": cid, "message_id": mid, "url": url, "label": label})
+    return links
+
+
 # --- COMMAND HANDLERS ---
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -75,6 +173,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n"
         "🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n"
         "📌 **Quick Admin Actions:**\n"
+        "• `/autopost` - Custom Auto-Posts schedule & manage karein\n"
+        "• `/editpost` - Telegram channel ke posted link ko edit karein\n"
+        "• `/editposts` - Multiple posted links ko ek saath edit karein\n"
         "• `/setprepost` - 30 min pehle wala post set karein\n"
         "• `/setpostpost` - Session end hone ke baad wala post set karein\n"
         "• `/status` - Bot live status aur upcoming schedule dekhein\n"
@@ -88,6 +189,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [
             InlineKeyboardButton("🚀 Start Session Now", callback_data="btn_start_session"),
             InlineKeyboardButton("📢 Send Pre-Post Now", callback_data="btn_send_prepost")
+        ],
+        [
+            InlineKeyboardButton("📆 Auto Posts", callback_data="btn_autopost"),
+            InlineKeyboardButton("✏️ Edit Channel Posts", callback_data="btn_editposts")
         ],
         [
             InlineKeyboardButton("📊 Status & Schedule", callback_data="btn_status"),
@@ -185,33 +290,15 @@ async def set_times_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    new_times = []
-    for arg in args:
-        t_clean = arg.replace(",", " ").strip()
-        for t in t_clean.split():
-            try:
-                parts = t.split(":")
-                h, m = int(parts[0]), int(parts[1])
-                if 0 <= h < 24 and 0 <= m < 60:
-                    new_times.append(f"{h:02d}:{m:02d}")
-                else:
-                    await update.message.reply_text(f"⚠️ Invalid time: `{t}`. Hours 0-23 and Minutes 0-59 hone chahiye.")
-                    return
-            except Exception:
-                await update.message.reply_text(f"⚠️ Invalid format: `{t}`. Format HH:MM hona chahiye.")
-                return
-
-    if not new_times:
-        await update.message.reply_text("⚠️ Koi valid time nahi mila.")
+    new_times, err = parse_times_tokens(args)
+    if err:
+        await update.message.reply_text(err, parse_mode="Markdown")
         return
 
-    new_times = sorted(list(set(new_times)))
     config.setdefault("session_settings", {})["session_times"] = new_times
     save_config(config)
 
-    # Reschedule jobs
-    from bot import schedule_all_daily_jobs
-    schedule_all_daily_jobs(context.job_queue, config)
+    _reschedule_jobs(context.job_queue, config)
 
     formatted_times = ", ".join(new_times)
     await update.message.reply_text(
@@ -231,17 +318,21 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     help_text = (
         "📖 **Admin Commands Guide**\n\n"
-        "1️⃣ **Custom Posts & Stickers:**\n"
+        "1️⃣ **Auto-Posts & Live Post Editing:**\n"
+        "• `/autopost` - Custom Auto-Posts add, schedule (IST), edit, ya send karein\n"
+        "• `/editpost [link]` - Channel ke posted message/link ko edit karein\n"
+        "• `/editposts [links...]` - Multiple posted links ko ek saath edit karein\n\n"
+        "2️⃣ **Custom Posts & Stickers:**\n"
         "• `/setprepost` - 30 minute pehle bhejne wala post set karein (Photo/Text/Forward)\n"
         "• `/setpostpost` - Session khatam hone ke baad wala post set karein\n"
         "• `/setwinsticker` - Win sticker set karein (reply karke ya send karke)\n"
         "• `/setlosssticker` - Loss sticker set karein (reply karke ya send karke)\n"
         "• `/preview` - Check karein ki kaisa post aur sticker save hai\n\n"
-        "2️⃣ **Session Controls:**\n"
+        "3️⃣ **Session Controls:**\n"
         "• `/startsession [channel_id]` - 6 rounds ka session abhi start karein\n"
         "• `/sendprepost [channel_id]` - Pre-session post turant test bhejein\n"
         "• `/sendpostpost [channel_id]` - End-session post turant test bhejein\n\n"
-        "3️⃣ **Channel Management:**\n"
+        "4️⃣ **Channel Management:**\n"
         "• `/channels` - Configured channels list\n"
         "• `/addchannel <channel_id> <starting_round> [name]` - Naya channel jodein\n"
         "• `/delchannel <channel_id>` - Channel remove karein\n"
@@ -371,11 +462,521 @@ async def set_losssticker_command(update: Update, context: ContextTypes.DEFAULT_
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    if user_id in _admin_waiting_state:
-        del _admin_waiting_state[user_id]
-        await update.message.reply_text("🚫 Setup mode cancel kar diya gaya.")
+    had_state = any(
+        user_id in store
+        for store in (_admin_waiting_state, _autopost_draft, _editpost_sessions)
+    )
+    _admin_waiting_state.pop(user_id, None)
+    _autopost_draft.pop(user_id, None)
+    _editpost_sessions.pop(user_id, None)
+    if had_state:
+        await update.effective_message.reply_text("🚫 Active setup/edit mode cancel kar diya gaya.")
     else:
-        await update.message.reply_text("Koi active action nahi tha.")
+        await update.effective_message.reply_text("Koi active action nahi tha.")
+
+
+# --- AUTO-POST MANAGER ---
+
+def _find_autopost(config: dict, ap_id: int):
+    for ap in config.get("auto_posts", []):
+        if int(ap.get("id", -1)) == int(ap_id):
+            return ap
+    return None
+
+
+async def render_autopost_list(target, config: dict, edit: bool = False):
+    auto_posts = config.get("auto_posts", [])
+    lines = ["📆 <b>Auto-Post Manager</b>\n"]
+    keyboard = []
+
+    if not auto_posts:
+        lines.append("Abhi koi Auto-Post saved nahi hai.")
+        lines.append("Neeche <b>➕ Add Auto-Post</b> dabayein ya <code>/autopost add</code> use karein.")
+    else:
+        for ap in auto_posts:
+            ap_id = ap.get("id")
+            status = "🟢 ACTIVE" if ap.get("is_active", True) else "🔴 PAUSED"
+            times = ", ".join(ap.get("times") or []) or "Manual Only"
+            preview = html.escape(_post_preview_label(ap))
+            lines.append(
+                f"<b>#{ap_id}. {html.escape(ap.get('name', f'Auto-Post #{ap_id}'))}</b> ({status})\n"
+                f"• <b>Type:</b> <code>{html.escape(ap.get('type', 'text'))}</code> | <b>IST:</b> <code>{html.escape(times)}</code>\n"
+                f"• <b>Preview:</b> {preview}\n"
+            )
+            keyboard.append([
+                InlineKeyboardButton(
+                    f"⚙️ Manage #{ap_id} ({times})",
+                    callback_data=f"ap_manage_{ap_id}"
+                )
+            ])
+
+    keyboard.append([InlineKeyboardButton("➕ Add New Auto-Post", callback_data="ap_add")])
+    keyboard.append([InlineKeyboardButton("🔄 Refresh List", callback_data="ap_list")])
+    markup = InlineKeyboardMarkup(keyboard)
+    text = "\n".join(lines)
+
+    if edit:
+        await target.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await target.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def render_autopost_menu(query, ap_id: int, config: dict):
+    ap = _find_autopost(config, ap_id)
+    if not ap:
+        await query.edit_message_text("❌ Auto-Post nahi mila.")
+        return
+
+    status = "🟢 ACTIVE" if ap.get("is_active", True) else "🔴 PAUSED"
+    times = ", ".join(ap.get("times") or []) or "Manual Only"
+    preview = html.escape(_post_preview_label(ap, max_len=140))
+    toggle_label = "⏸️ Pause" if ap.get("is_active", True) else "▶️ Resume"
+
+    text = (
+        f"⚙️ <b>Auto-Post #{ap_id}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Status:</b> {status}\n"
+        f"• <b>Type:</b> <code>{html.escape(ap.get('type', 'text'))}</code>\n"
+        f"• <b>Daily Times (IST):</b> <code>{html.escape(times)}</code>\n"
+        f"• <b>Content:</b> {preview}\n"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("🚀 Send Now", callback_data=f"ap_send_{ap_id}"),
+            InlineKeyboardButton(toggle_label, callback_data=f"ap_toggle_{ap_id}")
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Content", callback_data=f"ap_edit_content_{ap_id}"),
+            InlineKeyboardButton("🔗 Replace Link", callback_data=f"ap_edit_link_{ap_id}")
+        ],
+        [
+            InlineKeyboardButton("⏰ Change Times", callback_data=f"ap_edit_time_{ap_id}"),
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"ap_del_{ap_id}")
+        ],
+        [
+            InlineKeyboardButton("🔙 Back to Auto-Posts", callback_data="ap_list")
+        ]
+    ]
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def autopost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    msg = update.effective_message
+    config = load_config()
+    if not is_admin(user_id, config):
+        return
+
+    args = context.args or []
+    if not args:
+        await render_autopost_list(msg, config, edit=False)
+        return
+
+    sub = args[0].lower()
+
+    if sub == "add":
+        times_list = []
+        if len(args) >= 2:
+            times_list, err = parse_times_tokens(args[1:])
+            if err:
+                await msg.reply_text(err, parse_mode="Markdown")
+                return
+
+        reply = msg.reply_to_message
+        if reply:
+            post_data = extract_message_data(reply)
+            if times_list:
+                ap_id = _next_autopost_id(config)
+                item = {
+                    "id": ap_id,
+                    "name": f"Auto-Post #{ap_id}",
+                    **post_data,
+                    "times": times_list,
+                    "channels": [],
+                    "is_active": True
+                }
+                config.setdefault("auto_posts", []).append(item)
+                save_config(config)
+                _reschedule_jobs(context.job_queue, config)
+                await msg.reply_text(
+                    f"✅ Auto-Post **#{ap_id}** save & schedule ho gaya (`{', '.join(times_list)}` IST)!",
+                    parse_mode="Markdown"
+                )
+            else:
+                _autopost_draft[user_id] = {"mode": "create", "post_data": post_data}
+                _admin_waiting_state[user_id] = "waiting_for_autopost_times"
+                await msg.reply_text(
+                    "⏰ Ab daily IST timing bhejein (e.g. `14:00 20:00`) ya `skip` likhein (manual only).",
+                    parse_mode="Markdown"
+                )
+            return
+
+        _autopost_draft[user_id] = {"mode": "create", "times": times_list}
+        _admin_waiting_state[user_id] = "waiting_for_autopost_media"
+        await msg.reply_text(
+            "📩 **New Auto-Post Setup:**\n"
+            "Ab wo message (Text, Photo, Video, ya Sticker) bhejein ya forward karein jise Auto-Post karna hai.\n"
+            "*(Cancel: /cancel)*",
+            parse_mode="Markdown"
+        )
+        return
+
+    if len(args) >= 2 and sub in ("send", "toggle", "del", "delete", "time", "times"):
+        try:
+            ap_id = int(args[1])
+        except ValueError:
+            await msg.reply_text("⚠️ Valid Auto-Post ID dalein (e.g. `/autopost send 1`).", parse_mode="Markdown")
+            return
+
+        ap = _find_autopost(config, ap_id)
+        if not ap:
+            await msg.reply_text(f"❌ Auto-Post `#{ap_id}` nahi mila.", parse_mode="Markdown")
+            return
+
+        if sub == "send":
+            sent = await broadcast_autopost(context.bot, config, ap)
+            if not sent:
+                await msg.reply_text("⚠️ Koi active channel me post send nahi ho paya.")
+                return
+            links_txt = "\n".join(f"• {html.escape(s['link'])}" for s in sent)
+            await msg.reply_text(f"🚀 <b>Auto-Post #{ap_id} bhej diya gaya!</b>\n\n{links_txt}", parse_mode="HTML")
+            return
+
+        if sub == "toggle":
+            ap["is_active"] = not ap.get("is_active", True)
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            state_lbl = "ACTIVE 🟢" if ap["is_active"] else "PAUSED 🔴"
+            await msg.reply_text(f"Auto-Post `#{ap_id}` ab **{state_lbl}** hai.", parse_mode="Markdown")
+            return
+
+        if sub in ("del", "delete"):
+            config["auto_posts"] = [a for a in config.get("auto_posts", []) if int(a.get("id", -1)) != ap_id]
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await msg.reply_text(f"🗑️ Auto-Post `#{ap_id}` delete kar diya gaya.", parse_mode="Markdown")
+            return
+
+        if sub in ("time", "times"):
+            if len(args) < 3:
+                await msg.reply_text("⚠️ Format: `/autopost time <id> <HH:MM> [HH:MM]`", parse_mode="Markdown")
+                return
+            new_times, err = parse_times_tokens(args[2:])
+            if err:
+                await msg.reply_text(err, parse_mode="Markdown")
+                return
+            ap["times"] = new_times
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await msg.reply_text(f"⏰ Auto-Post `#{ap_id}` ka time update ho gaya: `{', '.join(new_times)}` IST", parse_mode="Markdown")
+            return
+
+    await msg.reply_text(
+        "📆 **Auto-Post Commands:**\n"
+        "• `/autopost` - List & manage panel\n"
+        "• `/autopost add [HH:MM ...]` - Naya auto-post add karein\n"
+        "• `/autopost send <id>` - Turant channels me bhejein\n"
+        "• `/autopost time <id> <HH:MM ...>` - Timing badlein\n"
+        "• `/autopost toggle <id>` - Pause / Resume\n"
+        "• `/autopost del <id>` - Delete karein",
+        parse_mode="Markdown"
+    )
+
+
+# --- LIVE CHANNEL POST EDITOR (/editpost & /editposts) ---
+
+async def _load_edit_session_and_render(msg, bot, user_id: int, links: list, append: bool = False):
+    if not links:
+        await msg.reply_text("⚠️ Koi valid Telegram post link nahi mila (Example: `https://t.me/channel/123` ya `https://t.me/c/123456/78`).", parse_mode="Markdown")
+        return
+
+    existing_sess = _editpost_sessions.get(user_id) if append else None
+    merged_links = list(existing_sess["links"]) if existing_sess else []
+    seen = {(str(l["chat_id"]).lower(), l["message_id"]) for l in merged_links}
+    for l in links:
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        if k not in seen:
+            seen.add(k)
+            merged_links.append(l)
+
+    snapshots = dict(existing_sess["snapshots"]) if existing_sess else {}
+    unique_urls = []
+    seen_urls = set()
+
+    for l in merged_links:
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        if k not in snapshots:
+            snapshots[k] = await fetch_post_snapshot(bot, user_id, l["chat_id"], l["message_id"])
+        snap = snapshots[k]
+        if snap.get("ok"):
+            for u in snap.get("urls", []):
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    unique_urls.append(u)
+
+    _editpost_sessions[user_id] = {
+        "links": merged_links,
+        "snapshots": snapshots,
+        "unique_urls": unique_urls,
+        "selected_old_url": None,
+        "step_idx": 0,
+        "last_old": None,
+        "last_new": None,
+    }
+    _admin_waiting_state.pop(user_id, None)
+
+    readable_cnt = sum(1 for s in snapshots.values() if s.get("ok"))
+    lines = [f"✏️ <b>Loaded {len(merged_links)} Post(s)</b> (Readable: {readable_cnt})\n"]
+
+    for i, l in enumerate(merged_links[:10], start=1):
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        snap = snapshots[k]
+        if snap.get("ok"):
+            kind = "Media" if snap["is_media"] else "Text"
+            prev = " ".join(snap["text"].split())[:80] or "(no caption)"
+            lines.append(f"<b>{i}.</b> <code>{html.escape(l['label'])}</code> [{kind}]\n   {html.escape(prev)}")
+        else:
+            lines.append(f"<b>{i}.</b> <code>{html.escape(l['label'])}</code> ⚠️ Read failed ({html.escape(snap.get('error', 'unknown'))})")
+
+    if len(merged_links) > 10:
+        lines.append(f"<i>...aur {len(merged_links) - 10} aur posts</i>")
+
+    if unique_urls:
+        lines.append("\n🔗 <b>Posts me mile Links:</b>")
+        for idx, u in enumerate(unique_urls[:5], start=1):
+            lines.append(f"{idx}. <code>{html.escape(u)}</code>")
+
+    keyboard = []
+    for idx, u in enumerate(unique_urls[:5]):
+        short_u = (u[:34] + "...") if len(u) > 37 else u
+        keyboard.append([InlineKeyboardButton(f"🔗 Replace: {short_u}", callback_data=f"ep_pick_url_{idx}")])
+
+    keyboard.append([
+        InlineKeyboardButton("🔍 Find & Replace (old => new)", callback_data="ep_find_replace"),
+        InlineKeyboardButton("📝 Replace Full Text", callback_data="ep_full_text")
+    ])
+    if len(merged_links) > 1:
+        keyboard.append([InlineKeyboardButton("📋 Edit One-by-One", callback_data="ep_step_by_step")])
+    keyboard.append([
+        InlineKeyboardButton("➕ Add More Links", callback_data="ep_add_more"),
+        InlineKeyboardButton("❌ Cancel", callback_data="ep_cancel")
+    ])
+
+    await msg.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def _run_bulk_replace(msg, bot, user_id: int, old_str: str, new_str: str):
+    sess = _editpost_sessions.get(user_id)
+    if not sess:
+        await msg.reply_text("⚠️ Edit session expire ho gaya. Dubara `/editposts` run karein.", parse_mode="Markdown")
+        return
+
+    updated, unchanged, skipped, failed = 0, 0, 0, 0
+    report = []
+
+    for l in sess["links"]:
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        snap = sess["snapshots"].get(k, {})
+        if not snap.get("ok"):
+            failed += 1
+            report.append(f"❌ <code>{html.escape(l['label'])}</code>: post read nahi ho paya ({html.escape(snap.get('error', 'error'))})")
+            continue
+
+        new_text, new_entities, changed = replace_with_entities(
+            snap["text"], snap["entities"], old_str, new_str
+        )
+        if not changed:
+            skipped += 1
+            report.append(f"⏭️ <code>{html.escape(l['label'])}</code>: match nahi mila")
+            continue
+
+        ok, note = await apply_post_edit(
+            bot,
+            l["chat_id"],
+            l["message_id"],
+            new_text,
+            is_media=snap["is_media"],
+            entities=new_entities
+        )
+        if ok:
+            if note == "unchanged":
+                unchanged += 1
+                report.append(f"⏭️ <code>{html.escape(l['label'])}</code>: already same")
+            else:
+                updated += 1
+                snap["text"] = new_text
+                snap["entities"] = new_entities or []
+                snap["urls"] = extract_urls_from_snapshot(new_text, snap["entities"])
+                report.append(f"✅ <code>{html.escape(l['label'])}</code>: updated")
+        else:
+            failed += 1
+            report.append(f"❌ <code>{html.escape(l['label'])}</code>: {html.escape(note)}")
+
+    sess["last_old"] = old_str
+    sess["last_new"] = new_str
+    sess["unique_urls"] = []
+    seen_u = set()
+    for s in sess["snapshots"].values():
+        if s.get("ok"):
+            for u in s.get("urls", []):
+                if u not in seen_u:
+                    seen_u.add(u)
+                    sess["unique_urls"].append(u)
+
+    summary = (
+        f"📊 <b>Bulk Edit Complete</b>\n"
+        f"✅ Updated: <b>{updated}</b> | ⏭️ Skipped: <b>{skipped + unchanged}</b> | ❌ Failed: <b>{failed}</b>\n\n"
+        + "\n".join(report[:15])
+    )
+    if len(report) > 15:
+        summary += f"\n<i>...aur {len(report) - 15} aur posts</i>"
+
+    keyboard = [
+        [InlineKeyboardButton("🔄 Saved Auto-Posts & Pre-Post me bhi update karein", callback_data="ep_sync_saved")],
+        [InlineKeyboardButton("✅ Done / Close", callback_data="ep_cancel")]
+    ]
+    await msg.reply_text(summary, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def _run_bulk_full_edit(msg, bot, user_id: int, new_text: str):
+    sess = _editpost_sessions.get(user_id)
+    if not sess:
+        await msg.reply_text("⚠️ Edit session expire ho gaya. Dubara `/editposts` run karein.", parse_mode="Markdown")
+        return
+
+    updated, failed = 0, 0
+    report = []
+    for l in sess["links"]:
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        snap = sess["snapshots"].get(k, {})
+        is_media = snap.get("is_media") if snap.get("ok") else None
+
+        ok, note = await apply_post_edit(
+            bot, l["chat_id"], l["message_id"], new_text, is_media=is_media
+        )
+        if ok:
+            updated += 1
+            if snap.get("ok"):
+                snap["text"] = new_text
+                snap["entities"] = []
+                snap["urls"] = extract_urls_from_snapshot(new_text, [])
+            report.append(f"✅ <code>{html.escape(l['label'])}</code>: {note}")
+        else:
+            failed += 1
+            report.append(f"❌ <code>{html.escape(l['label'])}</code>: {html.escape(note)}")
+
+    summary = (
+        f"📊 <b>Full Text/Caption Update Complete</b>\n"
+        f"✅ Updated: <b>{updated}</b> | ❌ Failed: <b>{failed}</b>\n\n"
+        + "\n".join(report[:15])
+    )
+    await msg.reply_text(summary, parse_mode="HTML")
+
+
+async def _show_step_prompt(msg, user_id: int):
+    sess = _editpost_sessions.get(user_id)
+    if not sess or sess["step_idx"] >= len(sess["links"]):
+        _admin_waiting_state.pop(user_id, None)
+        await msg.reply_text("🎉 Sabhi selected posts complete ho gaye!")
+        return
+
+    idx = sess["step_idx"]
+    total = len(sess["links"])
+    l = sess["links"][idx]
+    k = (str(l["chat_id"]).lower(), l["message_id"])
+    snap = sess["snapshots"].get(k, {})
+
+    lines = [f"📋 <b>Post {idx + 1} / {total}:</b> <code>{html.escape(l['label'])}</code>\n"]
+    if snap.get("ok"):
+        prev = html.escape(snap["text"][:400] or "(no text/caption)")
+        lines.append(f"<b>Current:</b>\n<pre>{prev}</pre>")
+        urls = snap.get("urls", [])
+        if len(urls) == 1:
+            lines.append(f"🔗 Found 1 link: <code>{html.escape(urls[0])}</code>")
+            lines.append("\nSirf <b>naya link</b> bhejein (auto-replace hoga), ya <code>old =&gt; new</code> likhein, ya poora naya text bhejein.")
+        else:
+            lines.append("\n<code>old =&gt; new</code> likhein ya poora naya text/caption bhejein.")
+    else:
+        lines.append("⚠️ Purana text read nahi ho paya — poora naya text/caption bhejein.")
+
+    lines.append("<i>(Skip karne ke liye <code>skip</code> likhein, rokne ke liye /cancel)</i>")
+    _admin_waiting_state[user_id] = "waiting_for_editpost_step"
+    await msg.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def editpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    msg = update.effective_message
+    config = load_config()
+    if not is_admin(user_id, config):
+        return
+
+    raw_after_cmd = msg.text.split(None, 1)[1] if msg.text and len(msg.text.split(None, 1)) > 1 else ""
+    links = parse_telegram_post_links(raw_after_cmd)
+
+    # Support quick one-liner: /editpost <link> <old> => <new>
+    if len(links) == 1:
+        cleaned = raw_after_cmd.replace(links[0]["url"], "", 1).strip()
+        old_s, new_s = _split_replace_pair(cleaned)
+        if old_s is not None:
+            snap = await fetch_post_snapshot(context.bot, user_id, links[0]["chat_id"], links[0]["message_id"])
+            if not snap.get("ok"):
+                await msg.reply_text(f"❌ Post read nahi ho paya: {snap.get('error')}")
+                return
+            new_text, new_entities, changed = replace_with_entities(snap["text"], snap["entities"], old_s, new_s)
+            if not changed:
+                await msg.reply_text("⚠️ Is post me purana link/text nahi mila.")
+                return
+            ok, note = await apply_post_edit(
+                context.bot, links[0]["chat_id"], links[0]["message_id"],
+                new_text, is_media=snap["is_media"], entities=new_entities
+            )
+            if ok:
+                await msg.reply_text(f"✅ Post `{links[0]['label']}` update ho gaya ({note})!", parse_mode="Markdown")
+            else:
+                await msg.reply_text(f"❌ Edit failed: {note}")
+            return
+
+    if links:
+        await _load_edit_session_and_render(msg, context.bot, user_id, links, append=False)
+        return
+
+    _editpost_sessions.pop(user_id, None)
+    _admin_waiting_state[user_id] = "waiting_for_editpost_links"
+    await msg.reply_text(
+        "✏️ **Post Edit Mode ON:**\n\n"
+        "Channel ke post ka **link** bhejein (ek ya ek saath multiple links bhej sakte hain):\n"
+        "• Public channel: `https://t.me/channel_name/123`\n"
+        "• Private channel: `https://t.me/c/2073987044/4244`\n\n"
+        "*(Bot channel me Admin hona chahiye aur Edit Messages permission ON honi chahiye. Cancel: /cancel)*",
+        parse_mode="Markdown"
+    )
+
+
+async def editposts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    msg = update.effective_message
+    config = load_config()
+    if not is_admin(user_id, config):
+        return
+
+    raw_after_cmd = msg.text.split(None, 1)[1] if msg.text and len(msg.text.split(None, 1)) > 1 else ""
+    links = parse_telegram_post_links(raw_after_cmd)
+    if links:
+        await _load_edit_session_and_render(msg, context.bot, user_id, links, append=False)
+        return
+
+    _editpost_sessions.pop(user_id, None)
+    _admin_waiting_state[user_id] = "waiting_for_editpost_links"
+    await msg.reply_text(
+        "✏️ **Multiple Posts Bulk Edit Mode ON:**\n\n"
+        "Ek saath sabhi channel posts ke **links** yahan paste karein (har line me ek link ya space se alag karke):\n\n"
+        "Example:\n"
+        "`https://t.me/xyzfreelooters/120`\n"
+        "`https://t.me/Thetradeexpertspred/4244`\n\n"
+        "*(Cancel karne ke liye /cancel likhein)*",
+        parse_mode="Markdown"
+    )
 
 
 # --- ADMIN MESSAGE COLLECTOR (WHEN IN WAITING STATE) ---
@@ -386,7 +987,7 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
     if not is_admin(user_id, config):
         return
 
-    msg = update.message
+    msg = update.effective_message
     state = _admin_waiting_state.get(user_id)
 
     # If admin sends a sticker directly without command
@@ -405,13 +1006,16 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
-    # If admin sends a photo or text post directly without command
-    if (msg.photo or msg.text) and not state:
+    # If admin sends a post directly without command
+    if (msg.photo or msg.video or msg.document or msg.animation or msg.text) and not state:
         _temp_post_cache[user_id] = extract_message_data(msg)
         keyboard = [
             [
                 InlineKeyboardButton("📢 Pre-Post (30 min pehle)", callback_data="set_post_pre"),
                 InlineKeyboardButton("🏁 End-Post (Session ke baad)", callback_data="set_post_end")
+            ],
+            [
+                InlineKeyboardButton("📆 Save as Auto-Post", callback_data="set_post_autopost")
             ]
         ]
         await msg.reply_text(
@@ -455,6 +1059,212 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
             await msg.reply_text("✅ **LOSS Sticker** save ho gaya! (20% Loss rate applied) ❤️", parse_mode="Markdown")
         else:
             await msg.reply_text("⚠️ Kripya valid Telegram sticker bhejein. (/cancel to abort)")
+
+    elif state == "waiting_for_autopost_media":
+        post_data = extract_message_data(msg)
+        draft = _autopost_draft.get(user_id) or {"mode": "create"}
+        preset_times = draft.get("times") or []
+        if preset_times:
+            ap_id = _next_autopost_id(config)
+            config.setdefault("auto_posts", []).append({
+                "id": ap_id,
+                "name": f"Auto-Post #{ap_id}",
+                **post_data,
+                "times": preset_times,
+                "channels": [],
+                "is_active": True
+            })
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            _admin_waiting_state.pop(user_id, None)
+            _autopost_draft.pop(user_id, None)
+            await msg.reply_text(f"✅ Auto-Post **#{ap_id}** save & schedule ho gaya (`{', '.join(preset_times)}` IST)!", parse_mode="Markdown")
+        else:
+            draft["post_data"] = post_data
+            _autopost_draft[user_id] = draft
+            _admin_waiting_state[user_id] = "waiting_for_autopost_times"
+            await msg.reply_text(
+                "⏰ Ab is Auto-Post ka **daily IST time** bhejein (24-hour format):\n"
+                "Example: `14:00 20:00` ya sirf `16:30`\n"
+                "*(Agar sirf manual bhejna ho toh `skip` likhein)*",
+                parse_mode="Markdown"
+            )
+
+    elif state == "waiting_for_autopost_times":
+        raw = (msg.text or "").strip()
+        if raw.lower() == "skip":
+            times_list = []
+        else:
+            times_list, err = parse_times_tokens(raw.split())
+            if err:
+                await msg.reply_text(err, parse_mode="Markdown")
+                return
+
+        draft = _autopost_draft.get(user_id) or {}
+        if draft.get("mode") == "edit_time":
+            ap_id = draft.get("ap_id")
+            ap = _find_autopost(config, ap_id)
+            if not ap:
+                _admin_waiting_state.pop(user_id, None)
+                _autopost_draft.pop(user_id, None)
+                await msg.reply_text("❌ Auto-Post nahi mila.")
+                return
+            ap["times"] = times_list
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            _admin_waiting_state.pop(user_id, None)
+            _autopost_draft.pop(user_id, None)
+            t_lbl = ", ".join(times_list) if times_list else "Manual Only"
+            await msg.reply_text(f"✅ Auto-Post `#{ap_id}` ka time update ho gaya: `{t_lbl}` IST", parse_mode="Markdown")
+        else:
+            post_data = draft.get("post_data")
+            if not post_data:
+                _admin_waiting_state.pop(user_id, None)
+                await msg.reply_text("⚠️ Draft expire ho gaya. Dubara `/autopost add` karein.", parse_mode="Markdown")
+                return
+            ap_id = _next_autopost_id(config)
+            config.setdefault("auto_posts", []).append({
+                "id": ap_id,
+                "name": f"Auto-Post #{ap_id}",
+                **post_data,
+                "times": times_list,
+                "channels": [],
+                "is_active": True
+            })
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            _admin_waiting_state.pop(user_id, None)
+            _autopost_draft.pop(user_id, None)
+            t_lbl = ", ".join(times_list) if times_list else "Manual Only"
+            await msg.reply_text(f"✅ Auto-Post **#{ap_id}** save ho gaya! Schedule: `{t_lbl}` IST 🚀", parse_mode="Markdown")
+
+    elif state == "waiting_for_autopost_edit_content":
+        draft = _autopost_draft.get(user_id) or {}
+        ap_id = draft.get("ap_id")
+        ap = _find_autopost(config, ap_id)
+        if not ap:
+            _admin_waiting_state.pop(user_id, None)
+            _autopost_draft.pop(user_id, None)
+            await msg.reply_text("❌ Auto-Post nahi mila.")
+            return
+        new_data = extract_message_data(msg)
+        for k in ("type", "file_id", "caption", "text"):
+            ap[k] = new_data.get(k)
+        save_config(config)
+        _admin_waiting_state.pop(user_id, None)
+        _autopost_draft.pop(user_id, None)
+        await msg.reply_text(f"✅ Auto-Post `#{ap_id}` ka content update ho gaya!", parse_mode="Markdown")
+
+    elif state == "waiting_for_autopost_edit_link":
+        draft = _autopost_draft.get(user_id) or {}
+        ap_id = draft.get("ap_id")
+        ap = _find_autopost(config, ap_id)
+        raw = (msg.text or "").strip()
+        if not ap or not raw:
+            await msg.reply_text("⚠️ Valid text/link bhejein (/cancel to abort).")
+            return
+        old_s, new_s = _split_replace_pair(raw)
+        if old_s is None:
+            field_val = ap.get("text") or ap.get("caption") or ""
+            urls = extract_urls_from_snapshot(field_val, None)
+            if len(urls) == 1:
+                old_s, new_s = urls[0], raw
+            else:
+                await msg.reply_text("⚠️ Is post me ek se zyada ya 0 links hain. Format likhein: `purana_link => naya_link`", parse_mode="Markdown")
+                return
+        changed = False
+        for field in ("text", "caption"):
+            if isinstance(ap.get(field), str) and old_s in ap[field]:
+                ap[field] = ap[field].replace(old_s, new_s)
+                changed = True
+        if not changed:
+            await msg.reply_text("⚠️ Auto-Post me purana link/text match nahi hua.")
+            return
+        save_config(config)
+        _admin_waiting_state.pop(user_id, None)
+        _autopost_draft.pop(user_id, None)
+        await msg.reply_text(f"✅ Auto-Post `#{ap_id}` me link update ho gaya!", parse_mode="Markdown")
+
+    elif state == "waiting_for_editpost_links":
+        links = _extract_post_refs_from_message(msg)
+        await _load_edit_session_and_render(msg, context.bot, user_id, links, append=False)
+
+    elif state == "waiting_for_editpost_add_links":
+        links = _extract_post_refs_from_message(msg)
+        await _load_edit_session_and_render(msg, context.bot, user_id, links, append=True)
+
+    elif state == "waiting_for_editpost_new_url":
+        new_url = (msg.text or "").strip()
+        sess = _editpost_sessions.get(user_id) or {}
+        old_url = sess.get("selected_old_url")
+        if not old_url or not new_url:
+            await msg.reply_text("⚠️ Valid naya link bhejein (/cancel to abort).")
+            return
+        _admin_waiting_state.pop(user_id, None)
+        await _run_bulk_replace(msg, context.bot, user_id, old_url, new_url)
+
+    elif state == "waiting_for_editpost_find_replace":
+        old_s, new_s = _split_replace_pair(msg.text or "")
+        if old_s is None:
+            await msg.reply_text("⚠️ Format galat hai. Aise bhejein:\n`purana_link => naya_link`", parse_mode="Markdown")
+            return
+        _admin_waiting_state.pop(user_id, None)
+        await _run_bulk_replace(msg, context.bot, user_id, old_s, new_s)
+
+    elif state == "waiting_for_editpost_full":
+        new_text = msg.text or msg.caption or ""
+        if not new_text:
+            await msg.reply_text("⚠️ Khali message send nahi ho sakta. Text/caption bhejein (/cancel).")
+            return
+        _admin_waiting_state.pop(user_id, None)
+        await _run_bulk_full_edit(msg, context.bot, user_id, new_text)
+
+    elif state == "waiting_for_editpost_step":
+        sess = _editpost_sessions.get(user_id)
+        if not sess:
+            _admin_waiting_state.pop(user_id, None)
+            await msg.reply_text("⚠️ Session expire ho gaya.")
+            return
+        raw = (msg.text or msg.caption or "").strip()
+        if raw.lower() == "skip":
+            sess["step_idx"] += 1
+            await _show_step_prompt(msg, user_id)
+            return
+
+        idx = sess["step_idx"]
+        l = sess["links"][idx]
+        k = (str(l["chat_id"]).lower(), l["message_id"])
+        snap = sess["snapshots"].get(k, {})
+
+        old_s, new_s = _split_replace_pair(raw)
+        if old_s is not None and snap.get("ok"):
+            new_text, new_entities, changed = replace_with_entities(snap["text"], snap["entities"], old_s, new_s)
+            if not changed:
+                await msg.reply_text("⚠️ Is post me purana text match nahi hua. Dubara bhejein ya `skip` likhein.", parse_mode="Markdown")
+                return
+        elif snap.get("ok") and len(snap.get("urls", [])) == 1 and raw.startswith(("http://", "https://")) and " " not in raw:
+            new_text, new_entities, _ = replace_with_entities(snap["text"], snap["entities"], snap["urls"][0], raw)
+        else:
+            new_text, new_entities = raw, None
+
+        ok, note = await apply_post_edit(
+            context.bot,
+            l["chat_id"],
+            l["message_id"],
+            new_text,
+            is_media=snap.get("is_media") if snap.get("ok") else None,
+            entities=new_entities
+        )
+        if ok:
+            if snap.get("ok"):
+                snap["text"] = new_text
+                snap["entities"] = new_entities or []
+                snap["urls"] = extract_urls_from_snapshot(new_text, snap["entities"])
+            await msg.reply_text(f"✅ Updated `{l['label']}` ({note})!", parse_mode="Markdown")
+            sess["step_idx"] += 1
+            await _show_step_prompt(msg, user_id)
+        else:
+            await msg.reply_text(f"❌ Edit failed on `{l['label']}`: {note}\nDubara bhejein ya `skip` likhein.", parse_mode="Markdown")
 
 
 # --- SESSION TRIGGER COMMANDS ---
@@ -845,6 +1655,21 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await send_custom_post(context.bot, ch["channel_id"], config.get("pre_post"))
             await query.message.reply_text(f"📢 Pre-session post `{ch['channel_id']}` me bhej diya gaya!", parse_mode="Markdown")
 
+    elif data == "btn_autopost":
+        await render_autopost_list(query.message, config, edit=False)
+
+    elif data == "btn_editposts":
+        _editpost_sessions.pop(user_id, None)
+        _admin_waiting_state[user_id] = "waiting_for_editpost_links"
+        await query.message.reply_text(
+            "✏️ **Channel Post / Multiple Posts Edit Mode:**\n\n"
+            "Ek ya multiple Telegram post links paste karein:\n"
+            "`https://t.me/channel_name/123`\n"
+            "`https://t.me/c/2073987044/4244`\n\n"
+            "*(Cancel: /cancel)*",
+            parse_mode="Markdown"
+        )
+
     elif data == "btn_preview":
         await preview_command(update, context)
 
@@ -901,6 +1726,144 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await query.edit_message_text("✅ Yeh post **End-Session Announcement (Session ke baad)** set ho gaya! 🏁")
         else:
             await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+
+    elif data == "set_post_autopost":
+        post_data = _temp_post_cache.get(user_id)
+        if post_data:
+            _autopost_draft[user_id] = {"mode": "create", "post_data": post_data}
+            _admin_waiting_state[user_id] = "waiting_for_autopost_times"
+            await query.edit_message_text(
+                "⏰ Ab is Auto-Post ka **daily IST time** bhejein (e.g. `14:00 20:00`) ya `skip` likhein (manual only).",
+                parse_mode="Markdown"
+            )
+        else:
+            await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+
+    # --- AUTO-POST CALLBACKS ---
+    elif data == "ap_list":
+        await render_autopost_list(query, config, edit=True)
+
+    elif data == "ap_add":
+        _autopost_draft[user_id] = {"mode": "create"}
+        _admin_waiting_state[user_id] = "waiting_for_autopost_media"
+        await query.message.reply_text(
+            "📩 **New Auto-Post:**\nText, Photo, Video, ya Sticker yahan bhejein/forward karein.\n*(Cancel: /cancel)*",
+            parse_mode="Markdown"
+        )
+
+    elif data.startswith("ap_manage_"):
+        ap_id = int(data.split("_")[2])
+        await render_autopost_menu(query, ap_id, config)
+
+    elif data.startswith("ap_send_"):
+        ap_id = int(data.split("_")[2])
+        ap = _find_autopost(config, ap_id)
+        if not ap:
+            await query.edit_message_text("❌ Auto-Post nahi mila.")
+            return
+        sent = await broadcast_autopost(context.bot, config, ap)
+        links_txt = "\n".join(f"• {html.escape(s['link'])}" for s in sent) or "Koi active channel nahi mila."
+        await query.message.reply_text(f"🚀 <b>Auto-Post #{ap_id} Sent:</b>\n\n{links_txt}", parse_mode="HTML")
+
+    elif data.startswith("ap_toggle_"):
+        ap_id = int(data.split("_")[2])
+        ap = _find_autopost(config, ap_id)
+        if ap:
+            ap["is_active"] = not ap.get("is_active", True)
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await render_autopost_menu(query, ap_id, config)
+
+    elif data.startswith("ap_del_"):
+        ap_id = int(data.split("_")[2])
+        config["auto_posts"] = [a for a in config.get("auto_posts", []) if int(a.get("id", -1)) != ap_id]
+        save_config(config)
+        _reschedule_jobs(context.job_queue, config)
+        await render_autopost_list(query, config, edit=True)
+
+    elif data.startswith("ap_edit_content_"):
+        ap_id = int(data.split("_")[3])
+        _autopost_draft[user_id] = {"mode": "edit_content", "ap_id": ap_id}
+        _admin_waiting_state[user_id] = "waiting_for_autopost_edit_content"
+        await query.message.reply_text(f"✏️ Auto-Post `#{ap_id}` ke liye naya message/photo/video bhejein (/cancel).", parse_mode="Markdown")
+
+    elif data.startswith("ap_edit_link_"):
+        ap_id = int(data.split("_")[3])
+        _autopost_draft[user_id] = {"mode": "edit_link", "ap_id": ap_id}
+        _admin_waiting_state[user_id] = "waiting_for_autopost_edit_link"
+        await query.message.reply_text(
+            f"🔗 Auto-Post `#{ap_id}` ka link replace karne ke liye:\n"
+            "Naya link bhejein (agar 1 link hai), ya `purana => naya` likhein. (/cancel)",
+            parse_mode="Markdown"
+        )
+
+    elif data.startswith("ap_edit_time_"):
+        ap_id = int(data.split("_")[3])
+        _autopost_draft[user_id] = {"mode": "edit_time", "ap_id": ap_id}
+        _admin_waiting_state[user_id] = "waiting_for_autopost_times"
+        await query.message.reply_text(f"⏰ Auto-Post `#{ap_id}` ke liye naya IST time bhejein (e.g. `14:00 20:00` ya `skip`).", parse_mode="Markdown")
+
+    # --- LIVE CHANNEL POST EDIT CALLBACKS ---
+    elif data.startswith("ep_pick_url_"):
+        idx = int(data.split("_")[3])
+        sess = _editpost_sessions.get(user_id)
+        if not sess or idx >= len(sess.get("unique_urls", [])):
+            await query.message.reply_text("⚠️ Session expire ho gaya. Dubara `/editposts` run karein.", parse_mode="Markdown")
+            return
+        old_url = sess["unique_urls"][idx]
+        sess["selected_old_url"] = old_url
+        _admin_waiting_state[user_id] = "waiting_for_editpost_new_url"
+        await query.message.reply_text(
+            f"🔗 <b>Old Link:</b>\n<code>{html.escape(old_url)}</code>\n\nAb <b>naya link</b> bhejein (ye sabhi selected posts me replace ho jaayega):",
+            parse_mode="HTML"
+        )
+
+    elif data == "ep_find_replace":
+        if user_id not in _editpost_sessions:
+            await query.message.reply_text("⚠️ Session expire ho gaya. Dubara `/editposts` run karein.", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_for_editpost_find_replace"
+        await query.message.reply_text(
+            "🔍 Replace karne ke liye format bhejein:\n`purana_link_ya_text => naya_link_ya_text`\n\n(/cancel to abort)",
+            parse_mode="Markdown"
+        )
+
+    elif data == "ep_full_text":
+        if user_id not in _editpost_sessions:
+            await query.message.reply_text("⚠️ Session expire ho gaya. Dubara `/editposts` run karein.", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_for_editpost_full"
+        await query.message.reply_text("📝 Sabhi selected posts par lagane ke liye poora naya text/caption bhejein (/cancel).", parse_mode="Markdown")
+
+    elif data == "ep_step_by_step":
+        sess = _editpost_sessions.get(user_id)
+        if not sess:
+            await query.message.reply_text("⚠️ Session expire ho gaya.")
+            return
+        sess["step_idx"] = 0
+        await _show_step_prompt(query.message, user_id)
+
+    elif data == "ep_add_more":
+        if user_id not in _editpost_sessions:
+            _admin_waiting_state[user_id] = "waiting_for_editpost_links"
+        else:
+            _admin_waiting_state[user_id] = "waiting_for_editpost_add_links"
+        await query.message.reply_text("➕ Aur Telegram post links bhejein (ek ya multiple):", parse_mode="Markdown")
+
+    elif data == "ep_sync_saved":
+        sess = _editpost_sessions.get(user_id) or {}
+        old_s, new_s = sess.get("last_old"), sess.get("last_new")
+        if not old_s:
+            await query.message.reply_text("⚠️ Koi recent replacement nahi mila.")
+            return
+        count = replace_in_saved_config_posts(config, old_s, new_s)
+        save_config(config)
+        await query.message.reply_text(f"✅ {count} saved bot post(s) (Pre-Post / Auto-Posts) me bhi link update kar diya gaya!", parse_mode="Markdown")
+
+    elif data == "ep_cancel":
+        _admin_waiting_state.pop(user_id, None)
+        _editpost_sessions.pop(user_id, None)
+        await query.edit_message_text("✅ Edit session close kar diya gaya.")
 
     # --- PER-CHANNEL ACTIONS ---
     elif data.startswith("manage_ch_"):
