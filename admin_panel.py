@@ -17,7 +17,9 @@ from post_editor import (
     replace_with_entities,
     fetch_post_snapshot,
     apply_post_edit,
-    replace_in_saved_config_posts
+    replace_in_saved_config_posts,
+    record_tracked_post,
+    discover_and_replace_link_across_channels
 )
 
 logger = logging.getLogger("AdminPanel")
@@ -174,8 +176,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n"
         "📌 **Quick Admin Actions:**\n"
         "• `/autopost` - Custom Auto-Posts schedule & manage karein\n"
-        "• `/editpost` - Telegram channel ke posted link ko edit karein\n"
-        "• `/editposts` - Multiple posted links ko ek saath edit karein\n"
+        "• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n"
+        "• `/editposts` - Multiple channel posts ko ek saath edit karein\n"
         "• `/setprepost` - 30 min pehle wala post set karein\n"
         "• `/setpostpost` - Session end hone ke baad wala post set karein\n"
         "• `/status` - Bot live status aur upcoming schedule dekhein\n"
@@ -192,7 +194,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton("📆 Auto Posts", callback_data="btn_autopost"),
-            InlineKeyboardButton("✏️ Edit Channel Posts", callback_data="btn_editposts")
+            InlineKeyboardButton("🔗 Replace Link / Edit Posts", callback_data="btn_editposts")
         ],
         [
             InlineKeyboardButton("📊 Status & Schedule", callback_data="btn_status"),
@@ -318,10 +320,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     help_text = (
         "📖 **Admin Commands Guide**\n\n"
-        "1️⃣ **Auto-Posts & Live Post Editing:**\n"
+        "1️⃣ **Auto-Posts & Link Replacement:**\n"
         "• `/autopost` - Custom Auto-Posts add, schedule (IST), edit, ya send karein\n"
-        "• `/editpost [link]` - Channel ke posted message/link ko edit karein\n"
-        "• `/editposts [links...]` - Multiple posted links ko ek saath edit karein\n\n"
+        "• `/replacelink` ya `/editpost` - 1st link jis-jis post me ho sabko 2nd link se badlein\n"
+        "• `/editposts [t.me links...]` - Specific multiple posts ko ek saath edit karein\n\n"
         "2️⃣ **Custom Posts & Stickers:**\n"
         "• `/setprepost` - 30 minute pehle bhejne wala post set karein (Photo/Text/Forward)\n"
         "• `/setpostpost` - Session khatam hone ke baad wala post set karein\n"
@@ -904,6 +906,87 @@ async def _show_step_prompt(msg, user_id: int):
     await msg.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+async def channel_post_tracker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Automatically records new/edited channel message IDs so private channels stay indexed too."""
+    post = update.channel_post or update.edited_channel_post
+    if post and getattr(post, "chat", None):
+        record_tracked_post(post.chat.id, post.message_id)
+        if getattr(post.chat, "username", None):
+            record_tracked_post(f"@{post.chat.username}", post.message_id)
+
+
+def _count_saved_config_matches(config: dict, old_str: str) -> int:
+    if not old_str:
+        return 0
+    cnt = 0
+    for key in ("pre_post", "post_post"):
+        p = config.get(key) or {}
+        if old_str in (p.get("text") or "") or old_str in (p.get("caption") or ""):
+            cnt += 1
+    for ap in config.get("auto_posts", []):
+        if old_str in (ap.get("text") or "") or old_str in (ap.get("caption") or ""):
+            cnt += 1
+    for ch in config.get("channels", []):
+        for key in ("pre_post", "post_post"):
+            p = ch.get(key) or {}
+            if old_str in (p.get("text") or "") or old_str in (p.get("caption") or ""):
+                cnt += 1
+    return cnt
+
+
+async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_link: str, new_link: str):
+    await msg.reply_text(
+        f"🔎 <b>Channels scan ho rahe hain...</b>\n"
+        f"• <b>1st (Existing):</b> <code>{html.escape(old_link)}</code>\n"
+        f"• <b>2nd (New):</b> <code>{html.escape(new_link)}</code>",
+        parse_mode="HTML"
+    )
+
+    res = await discover_and_replace_link_across_channels(bot, config, user_id, old_link, new_link)
+    _editpost_sessions[user_id] = {
+        "links": [],
+        "snapshots": {},
+        "unique_urls": [],
+        "last_old": old_link,
+        "last_new": new_link,
+    }
+
+    lines = [
+        "📊 <b>Link Replacement Complete</b>",
+        f"📢 Channels scanned: <b>{res['channels_scanned']}</b> | Posts checked: <b>{res['candidates_checked']}</b>",
+        f"✅ Updated: <b>{res['updated']}</b> | ⏭️ Same: <b>{res['unchanged']}</b> | ❌ Failed: <b>{res['failed']}</b>",
+    ]
+    if res["details"]:
+        lines.append("")
+        lines.extend(html.escape(d) for d in res["details"][:20])
+        if len(res["details"]) > 20:
+            lines.append(f"<i>...aur {len(res['details']) - 20} aur posts</i>")
+    elif res["updated"] == 0 and res["failed"] == 0:
+        lines.append(
+            "\n⚠️ Recent channel posts (~300 public posts / pinned / tracked) me yeh 1st link nahi mila.\n"
+            "<i>(Agar kisi private/bahut purane post me ho toh us post ka <code>https://t.me/...</code> link bhej kar bhi edit kar sakte hain.)</i>"
+        )
+
+    saved_matches = _count_saved_config_matches(config, old_link)
+    keyboard = []
+    if saved_matches > 0:
+        lines.append(f"\n📌 Bot ke <b>{saved_matches}</b> saved post(s) (Pre-Post / Auto-Post) me bhi yeh 1st link mila hai.")
+        keyboard.append([InlineKeyboardButton(f"🔄 Saved Posts ({saved_matches}) me bhi update karein", callback_data="ep_sync_saved")])
+    keyboard.append([InlineKeyboardButton("✅ Done / Close", callback_data="ep_cancel")])
+
+    await msg.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+def _prompt_first_link_text() -> str:
+    return (
+        "🔗 <b>Link Replace Mode (1st Link → 2nd Link):</b>\n\n"
+        "<b>1st Link bhejein</b> (Existing link jo abhi posts me hai):\n"
+        "Example: <code>https://shreewin23.site/#/register?invitationCode=123</code>\n\n"
+        "<i>(Tips: Aap ek saath dono links 2 lines par bhi bhej sakte hain, "
+        "ya kisi specific post ke liye <code>https://t.me/channel/123</code> link bhi bhej sakte hain. Cancel: /cancel)</i>"
+    )
+
+
 async def editpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     msg = update.effective_message
@@ -911,10 +994,10 @@ async def editpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user_id, config):
         return
 
-    raw_after_cmd = msg.text.split(None, 1)[1] if msg.text and len(msg.text.split(None, 1)) > 1 else ""
+    raw_after_cmd = msg.text.split(None, 1)[1].strip() if msg.text and len(msg.text.split(None, 1)) > 1 else ""
     links = parse_telegram_post_links(raw_after_cmd)
 
-    # Support quick one-liner: /editpost <link> <old> => <new>
+    # Support quick one-liner on specific post: /editpost <t.me_link> <old> => <new>
     if len(links) == 1:
         cleaned = raw_after_cmd.replace(links[0]["url"], "", 1).strip()
         old_s, new_s = _split_replace_pair(cleaned)
@@ -941,42 +1024,33 @@ async def editpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _load_edit_session_and_render(msg, context.bot, user_id, links, append=False)
         return
 
+    if raw_after_cmd:
+        old_s, new_s = _split_replace_pair(raw_after_cmd)
+        if old_s is not None:
+            await _run_global_link_replace(msg, context.bot, user_id, config, old_s, new_s)
+            return
+        parts = [p.strip() for p in raw_after_cmd.splitlines() if p.strip()]
+        if len(parts) < 2:
+            parts = [p.strip() for p in raw_after_cmd.split() if p.strip()]
+        if len(parts) == 2:
+            await _run_global_link_replace(msg, context.bot, user_id, config, parts[0], parts[1])
+            return
+        _editpost_sessions[user_id] = {"old_link": raw_after_cmd}
+        _admin_waiting_state[user_id] = "waiting_for_global_new_link"
+        await msg.reply_text(
+            f"✅ <b>1st Link (Existing):</b>\n<code>{html.escape(raw_after_cmd)}</code>\n\n"
+            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo iski jagah sabhi posts me lagana hai):",
+            parse_mode="HTML"
+        )
+        return
+
     _editpost_sessions.pop(user_id, None)
-    _admin_waiting_state[user_id] = "waiting_for_editpost_links"
-    await msg.reply_text(
-        "✏️ **Post Edit Mode ON:**\n\n"
-        "Channel ke post ka **link** bhejein (ek ya ek saath multiple links bhej sakte hain):\n"
-        "• Public channel: `https://t.me/channel_name/123`\n"
-        "• Private channel: `https://t.me/c/2073987044/4244`\n\n"
-        "*(Bot channel me Admin hona chahiye aur Edit Messages permission ON honi chahiye. Cancel: /cancel)*",
-        parse_mode="Markdown"
-    )
+    _admin_waiting_state[user_id] = "waiting_for_editpost_input"
+    await msg.reply_text(_prompt_first_link_text(), parse_mode="HTML")
 
 
 async def editposts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    msg = update.effective_message
-    config = load_config()
-    if not is_admin(user_id, config):
-        return
-
-    raw_after_cmd = msg.text.split(None, 1)[1] if msg.text and len(msg.text.split(None, 1)) > 1 else ""
-    links = parse_telegram_post_links(raw_after_cmd)
-    if links:
-        await _load_edit_session_and_render(msg, context.bot, user_id, links, append=False)
-        return
-
-    _editpost_sessions.pop(user_id, None)
-    _admin_waiting_state[user_id] = "waiting_for_editpost_links"
-    await msg.reply_text(
-        "✏️ **Multiple Posts Bulk Edit Mode ON:**\n\n"
-        "Ek saath sabhi channel posts ke **links** yahan paste karein (har line me ek link ya space se alag karke):\n\n"
-        "Example:\n"
-        "`https://t.me/xyzfreelooters/120`\n"
-        "`https://t.me/Thetradeexpertspred/4244`\n\n"
-        "*(Cancel karne ke liye /cancel likhein)*",
-        parse_mode="Markdown"
-    )
+    await editpost_command(update, context)
 
 
 # --- ADMIN MESSAGE COLLECTOR (WHEN IN WAITING STATE) ---
@@ -1184,6 +1258,53 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
         _admin_waiting_state.pop(user_id, None)
         _autopost_draft.pop(user_id, None)
         await msg.reply_text(f"✅ Auto-Post `#{ap_id}` me link update ho gaya!", parse_mode="Markdown")
+
+    elif state == "waiting_for_editpost_input":
+        raw = (msg.text or msg.caption or "").strip()
+        post_refs = _extract_post_refs_from_message(msg)
+        if post_refs:
+            await _load_edit_session_and_render(msg, context.bot, user_id, post_refs, append=False)
+            return
+
+        old_s, new_s = _split_replace_pair(raw)
+        if old_s is not None:
+            _admin_waiting_state.pop(user_id, None)
+            await _run_global_link_replace(msg, context.bot, user_id, config, old_s, new_s)
+            return
+
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if len(lines) == 2:
+            _admin_waiting_state.pop(user_id, None)
+            await _run_global_link_replace(msg, context.bot, user_id, config, lines[0], lines[1])
+            return
+
+        tokens = [t.strip() for t in raw.split() if t.strip()]
+        if len(tokens) == 2:
+            _admin_waiting_state.pop(user_id, None)
+            await _run_global_link_replace(msg, context.bot, user_id, config, tokens[0], tokens[1])
+            return
+
+        if not raw:
+            await msg.reply_text("⚠️ Valid 1st link bhejein (/cancel to abort).")
+            return
+
+        _editpost_sessions[user_id] = {"old_link": raw}
+        _admin_waiting_state[user_id] = "waiting_for_global_new_link"
+        await msg.reply_text(
+            f"✅ <b>1st Link (Existing):</b>\n<code>{html.escape(raw)}</code>\n\n"
+            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo 1st link ki jagah sabhi posts me lagana hai):",
+            parse_mode="HTML"
+        )
+
+    elif state == "waiting_for_global_new_link":
+        new_link = (msg.text or msg.caption or "").strip()
+        sess = _editpost_sessions.get(user_id) or {}
+        old_link = sess.get("old_link")
+        if not old_link or not new_link:
+            await msg.reply_text("⚠️ Valid 2nd link bhejein (/cancel to abort).")
+            return
+        _admin_waiting_state.pop(user_id, None)
+        await _run_global_link_replace(msg, context.bot, user_id, config, old_link, new_link)
 
     elif state == "waiting_for_editpost_links":
         links = _extract_post_refs_from_message(msg)
@@ -1660,15 +1781,8 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     elif data == "btn_editposts":
         _editpost_sessions.pop(user_id, None)
-        _admin_waiting_state[user_id] = "waiting_for_editpost_links"
-        await query.message.reply_text(
-            "✏️ **Channel Post / Multiple Posts Edit Mode:**\n\n"
-            "Ek ya multiple Telegram post links paste karein:\n"
-            "`https://t.me/channel_name/123`\n"
-            "`https://t.me/c/2073987044/4244`\n\n"
-            "*(Cancel: /cancel)*",
-            parse_mode="Markdown"
-        )
+        _admin_waiting_state[user_id] = "waiting_for_editpost_input"
+        await query.message.reply_text(_prompt_first_link_text(), parse_mode="HTML")
 
     elif data == "btn_preview":
         await preview_command(update, context)

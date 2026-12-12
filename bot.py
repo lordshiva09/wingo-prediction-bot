@@ -41,6 +41,7 @@ from admin_panel import (
     autopost_command,
     editpost_command,
     editposts_command,
+    channel_post_tracker,
     cancel_command,
     start_session_command,
     send_prepost_command,
@@ -208,7 +209,7 @@ def build_application(token: str):
     app.add_handler(CommandHandler("setwinsticker", set_winsticker_command))
     app.add_handler(CommandHandler("setlosssticker", set_losssticker_command))
     app.add_handler(CommandHandler(["autopost", "autoposts"], autopost_command))
-    app.add_handler(CommandHandler(["editpost", "editlink"], editpost_command))
+    app.add_handler(CommandHandler(["editpost", "editlink", "replacelink"], editpost_command))
     app.add_handler(CommandHandler(["editposts", "editmultiposts", "bulkedit"], editposts_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
 
@@ -230,8 +231,11 @@ def build_application(token: str):
     # Button Callbacks
     app.add_handler(CallbackQueryHandler(button_callback_handler))
 
-    # Message Collector for saving custom text, photo, stickers
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, admin_message_collector))
+    # Track channel posts automatically for private/future bulk link replacement
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST | filters.UpdateType.EDITED_CHANNEL_POST, channel_post_tracker))
+
+    # Message Collector for saving custom text, photo, stickers (private admin chats only)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, admin_message_collector))
 
     # Global Error Handler (Gracefully handles 409 Conflict during cloud rolling deploys)
     async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

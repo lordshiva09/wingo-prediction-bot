@@ -5,6 +5,7 @@ from typing import Set
 from telegram.error import BadRequest
 from pattern_engine import format_prediction_message
 from config import save_config, load_config
+from post_editor import record_tracked_post
 
 logger = logging.getLogger("SessionManager")
 
@@ -91,20 +92,25 @@ async def send_custom_post(bot, chat_id: str, post_data: dict):
             raise
 
     try:
+        sent_msg = None
         if post_type == "photo" and file_id:
-            return await _send_with_markdown_fallback(bot.send_photo, chat_id=chat_id, photo=file_id, caption=caption)
+            sent_msg = await _send_with_markdown_fallback(bot.send_photo, chat_id=chat_id, photo=file_id, caption=caption)
         elif post_type == "video" and file_id:
-            return await _send_with_markdown_fallback(bot.send_video, chat_id=chat_id, video=file_id, caption=caption)
+            sent_msg = await _send_with_markdown_fallback(bot.send_video, chat_id=chat_id, video=file_id, caption=caption)
         elif post_type == "animation" and file_id:
-            return await _send_with_markdown_fallback(bot.send_animation, chat_id=chat_id, animation=file_id, caption=caption)
+            sent_msg = await _send_with_markdown_fallback(bot.send_animation, chat_id=chat_id, animation=file_id, caption=caption)
         elif post_type == "document" and file_id:
-            return await _send_with_markdown_fallback(bot.send_document, chat_id=chat_id, document=file_id, caption=caption)
+            sent_msg = await _send_with_markdown_fallback(bot.send_document, chat_id=chat_id, document=file_id, caption=caption)
         elif post_type == "sticker" and file_id:
-            return await bot.send_sticker(chat_id=chat_id, sticker=file_id)
+            sent_msg = await bot.send_sticker(chat_id=chat_id, sticker=file_id)
         else:
             text = post_data.get("text", "")
             if text:
-                return await _send_with_markdown_fallback(bot.send_message, chat_id=chat_id, text=text)
+                sent_msg = await _send_with_markdown_fallback(bot.send_message, chat_id=chat_id, text=text)
+
+        if sent_msg and str(chat_id).startswith(("-100", "@")):
+            record_tracked_post(chat_id, sent_msg.message_id)
+        return sent_msg
     except Exception as e:
         logger.error(f"Error sending custom post to {chat_id}: {e}")
     return None
