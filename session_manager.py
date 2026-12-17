@@ -5,7 +5,7 @@ from typing import Set
 from telegram.error import BadRequest
 from pattern_engine import format_prediction_message
 from config import save_config, load_config
-from post_editor import record_tracked_post
+from post_editor import record_tracked_post, extract_urls_from_snapshot
 
 logger = logging.getLogger("SessionManager")
 
@@ -109,7 +109,10 @@ async def send_custom_post(bot, chat_id: str, post_data: dict):
                 sent_msg = await _send_with_markdown_fallback(bot.send_message, chat_id=chat_id, text=text)
 
         if sent_msg and str(chat_id).startswith(("-100", "@")):
-            record_tracked_post(chat_id, sent_msg.message_id)
+            msg_txt = getattr(sent_msg, "caption", None) or getattr(sent_msg, "text", None) or ""
+            msg_ents = getattr(sent_msg, "caption_entities", None) or getattr(sent_msg, "entities", None) or []
+            urls = extract_urls_from_snapshot(msg_txt, msg_ents, reply_markup=getattr(sent_msg, "reply_markup", None))
+            record_tracked_post(chat_id, sent_msg.message_id, urls=urls)
         return sent_msg
     except Exception as e:
         logger.error(f"Error sending custom post to {chat_id}: {e}")

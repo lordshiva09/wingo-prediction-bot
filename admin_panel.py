@@ -1,4 +1,5 @@
 import html
+import asyncio
 import logging
 import datetime
 import zoneinfo
@@ -14,6 +15,7 @@ from session_manager import (
 from post_editor import (
     parse_telegram_post_links,
     extract_urls_from_snapshot,
+    replace_reply_markup_urls,
     replace_with_entities,
     fetch_post_snapshot,
     apply_post_edit,
@@ -31,6 +33,7 @@ _temp_sticker_cache = {}
 _temp_post_cache = {}
 _autopost_draft = {}
 _editpost_sessions = {}
+_active_replace_tasks = {}
 
 def is_admin(user_id: int, config: dict) -> bool:
     admin_ids = config.get("admin_ids", [])
@@ -471,8 +474,14 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _admin_waiting_state.pop(user_id, None)
     _autopost_draft.pop(user_id, None)
     _editpost_sessions.pop(user_id, None)
+
+    active_job = _active_replace_tasks.get(user_id)
+    if active_job and not active_job["task"].done():
+        active_job["cancel_event"].set()
+        had_state = True
+
     if had_state:
-        await update.effective_message.reply_text("🚫 Active setup/edit mode cancel kar diya gaya.")
+        await update.effective_message.reply_text("🚫 Active setup/scan cancel kar diya gaya.")
     else:
         await update.effective_message.reply_text("Koi active action nahi tha.")
 
@@ -705,16 +714,28 @@ async def _load_edit_session_and_render(msg, bot, user_id: int, links: list, app
     unique_urls = []
     seen_urls = set()
 
+    notice_msg = None
+    if len(merged_links) > 15:
+        notice_msg = await msg.reply_text(f"⏳ {len(merged_links)} posts read ho rahe hain, kripya wait karein...")
+
     for l in merged_links:
         k = (str(l["chat_id"]).lower(), l["message_id"])
         if k not in snapshots:
             snapshots[k] = await fetch_post_snapshot(bot, user_id, l["chat_id"], l["message_id"])
+            if len(merged_links) > 15:
+                await asyncio.sleep(0.35)
         snap = snapshots[k]
         if snap.get("ok"):
             for u in snap.get("urls", []):
                 if u not in seen_urls:
                     seen_urls.add(u)
                     unique_urls.append(u)
+
+    if notice_msg:
+        try:
+            await notice_msg.delete()
+        except Exception:
+            pass
 
     _editpost_sessions[user_id] = {
         "links": merged_links,
@@ -784,10 +805,13 @@ async def _run_bulk_replace(msg, bot, user_id: int, old_str: str, new_str: str):
             report.append(f"❌ <code>{html.escape(l['label'])}</code>: post read nahi ho paya ({html.escape(snap.get('error', 'error'))})")
             continue
 
-        new_text, new_entities, changed = replace_with_entities(
+        new_text, new_entities, text_changed = replace_with_entities(
             snap["text"], snap["entities"], old_str, new_str
         )
-        if not changed:
+        new_markup, markup_changed = replace_reply_markup_urls(
+            snap.get("reply_markup"), old_str, new_str
+        )
+        if not text_changed and not markup_changed:
             skipped += 1
             report.append(f"⏭️ <code>{html.escape(l['label'])}</code>: match nahi mila")
             continue
@@ -798,7 +822,9 @@ async def _run_bulk_replace(msg, bot, user_id: int, old_str: str, new_str: str):
             l["message_id"],
             new_text,
             is_media=snap["is_media"],
-            entities=new_entities
+            entities=new_entities,
+            reply_markup=new_markup if snap.get("reply_markup") is not None else None,
+            markup_only=(markup_changed and not text_changed)
         )
         if ok:
             if note == "unchanged":
@@ -808,11 +834,15 @@ async def _run_bulk_replace(msg, bot, user_id: int, old_str: str, new_str: str):
                 updated += 1
                 snap["text"] = new_text
                 snap["entities"] = new_entities or []
-                snap["urls"] = extract_urls_from_snapshot(new_text, snap["entities"])
+                snap["reply_markup"] = new_markup
+                snap["urls"] = extract_urls_from_snapshot(new_text, snap["entities"], reply_markup=new_markup)
                 report.append(f"✅ <code>{html.escape(l['label'])}</code>: updated")
         else:
             failed += 1
             report.append(f"❌ <code>{html.escape(l['label'])}</code>: {html.escape(note)}")
+
+        if len(sess["links"]) > 15:
+            await asyncio.sleep(0.55)
 
     sess["last_old"] = old_str
     sess["last_new"] = new_str
@@ -907,12 +937,15 @@ async def _show_step_prompt(msg, user_id: int):
 
 
 async def channel_post_tracker(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Automatically records new/edited channel message IDs so private channels stay indexed too."""
+    """Automatically records new/edited channel message IDs and URLs so private channels stay indexed too."""
     post = update.channel_post or update.edited_channel_post
     if post and getattr(post, "chat", None):
-        record_tracked_post(post.chat.id, post.message_id)
+        txt = getattr(post, "caption", None) or getattr(post, "text", None) or ""
+        ents = getattr(post, "caption_entities", None) or getattr(post, "entities", None) or []
+        urls = extract_urls_from_snapshot(txt, ents, reply_markup=getattr(post, "reply_markup", None))
+        record_tracked_post(post.chat.id, post.message_id, urls=urls)
         if getattr(post.chat, "username", None):
-            record_tracked_post(f"@{post.chat.username}", post.message_id)
+            record_tracked_post(f"@{post.chat.username}", post.message_id, urls=urls)
 
 
 def _count_saved_config_matches(config: dict, old_str: str) -> int:
@@ -935,46 +968,107 @@ def _count_saved_config_matches(config: dict, old_str: str) -> int:
 
 
 async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_link: str, new_link: str):
-    await msg.reply_text(
-        f"🔎 <b>Channels scan ho rahe hain...</b>\n"
+    existing = _active_replace_tasks.get(user_id)
+    if existing and not existing["task"].done():
+        await msg.reply_text("⏳ Ek full-channel scan already chal raha hai. Rokne ke liye /cancel bhejein.")
+        return
+
+    status_msg = await msg.reply_text(
+        f"🔎 <b>Poora channel scan start ho raha hai...</b>\n"
         f"• <b>1st (Existing):</b> <code>{html.escape(old_link)}</code>\n"
-        f"• <b>2nd (New):</b> <code>{html.escape(new_link)}</code>",
+        f"• <b>2nd (New):</b> <code>{html.escape(new_link)}</code>\n\n"
+        f"<i>(Har channel ki #1 se latest post tak check hoga. Rokne ke liye /cancel)</i>",
         parse_mode="HTML"
     )
 
-    res = await discover_and_replace_link_across_channels(bot, config, user_id, old_link, new_link)
-    _editpost_sessions[user_id] = {
-        "links": [],
-        "snapshots": {},
-        "unique_urls": [],
-        "last_old": old_link,
-        "last_new": new_link,
-    }
+    cancel_event = asyncio.Event()
 
-    lines = [
-        "📊 <b>Link Replacement Complete</b>",
-        f"📢 Channels scanned: <b>{res['channels_scanned']}</b> | Posts checked: <b>{res['candidates_checked']}</b>",
-        f"✅ Updated: <b>{res['updated']}</b> | ⏭️ Same: <b>{res['unchanged']}</b> | ❌ Failed: <b>{res['failed']}</b>",
-    ]
-    if res["details"]:
-        lines.append("")
-        lines.extend(html.escape(d) for d in res["details"][:20])
-        if len(res["details"]) > 20:
-            lines.append(f"<i>...aur {len(res['details']) - 20} aur posts</i>")
-    elif res["updated"] == 0 and res["failed"] == 0:
-        lines.append(
-            "\n⚠️ Recent channel posts (~300 public posts / pinned / tracked) me yeh 1st link nahi mila.\n"
-            "<i>(Agar kisi private/bahut purane post me ho toh us post ka <code>https://t.me/...</code> link bhej kar bhi edit kar sakte hain.)</i>"
-        )
+    async def _progress_cb(progress_html: str):
+        try:
+            await status_msg.edit_text(
+                f"{progress_html}\n\n"
+                f"• <b>1st:</b> <code>{html.escape(old_link[:60])}</code>\n"
+                f"• <b>2nd:</b> <code>{html.escape(new_link[:60])}</code>\n"
+                f"<i>(Rokne ke liye /cancel)</i>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
 
-    saved_matches = _count_saved_config_matches(config, old_link)
-    keyboard = []
-    if saved_matches > 0:
-        lines.append(f"\n📌 Bot ke <b>{saved_matches}</b> saved post(s) (Pre-Post / Auto-Post) me bhi yeh 1st link mila hai.")
-        keyboard.append([InlineKeyboardButton(f"🔄 Saved Posts ({saved_matches}) me bhi update karein", callback_data="ep_sync_saved")])
-    keyboard.append([InlineKeyboardButton("✅ Done / Close", callback_data="ep_cancel")])
+    async def _job():
+        try:
+            res = await discover_and_replace_link_across_channels(
+                bot,
+                config,
+                user_id,
+                old_link,
+                new_link,
+                progress_cb=_progress_cb,
+                cancel_check=cancel_event.is_set
+            )
+            _editpost_sessions[user_id] = {
+                "links": [],
+                "snapshots": {},
+                "unique_urls": [],
+                "last_old": old_link,
+                "last_new": new_link,
+            }
 
-    await msg.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+            title = "🛑 <b>Link Replacement Cancelled</b>" if res.get("cancelled") else "📊 <b>Full-Channel Link Replacement Complete</b>"
+            lines = [
+                title,
+                f"📢 Channels: <b>{res['channels_scanned']}</b> | Total Posts Scanned: <b>{res.get('posts_scanned', 0)}</b> | Matches: <b>{res['candidates_checked']}</b>",
+                f"✅ Updated: <b>{res['updated']}</b> | ⏭️ Same: <b>{res['unchanged']}</b> | ❌ Failed: <b>{res['failed']}</b>",
+            ]
+            if res.get("private_channels"):
+                priv_lbl = ", ".join(html.escape(p) for p in res["private_channels"])
+                lines.append(
+                    f"\n🔒 <i>Private channel ({priv_lbl}) me Telegram sirf tracked/pinned posts hi dikhata hai; "
+                    f"purane private posts ke liye <code>https://t.me/c/channel_id/1-500</code> range link bhej sakte hain.</i>"
+                )
+
+            details = res.get("details") or []
+            if details:
+                lines.append("")
+                for d in details[:25]:
+                    lines.append(html.escape(d))
+                if len(details) > 25:
+                    lines.append(f"<i>...aur {len(details) - 25} aur posts updated/checked (neeche next message dekhein)</i>")
+            elif res["updated"] == 0 and res["failed"] == 0:
+                lines.append(
+                    "\n⚠️ Channel ke kisi bhi post me yeh 1st link nahi mila.\n"
+                    "<i>(Check karein ki 1st link exact match ho; agar private/custom post ho toh <code>https://t.me/...</code> link bhej kar edit kar sakte hain.)</i>"
+                )
+
+            saved_matches = _count_saved_config_matches(config, old_link)
+            keyboard = []
+            if saved_matches > 0:
+                lines.append(f"\n📌 Bot ke <b>{saved_matches}</b> saved post(s) (Pre-Post / Auto-Post) me bhi yeh 1st link mila hai.")
+                keyboard.append([InlineKeyboardButton(f"🔄 Saved Posts ({saved_matches}) me bhi update karein", callback_data="ep_sync_saved")])
+            keyboard.append([InlineKeyboardButton("✅ Done / Close", callback_data="ep_cancel")])
+
+            await msg.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+            # If more than 25 posts were matched, send remaining links in chunks cleanly
+            if len(details) > 25:
+                chunk_lines = [html.escape(d) for d in details[25:100]]
+                if len(details) > 100:
+                    chunk_lines.append(f"<i>...total {len(details)} posts processed.</i>")
+                await msg.reply_text("📋 <b>Remaining Posts:</b>\n" + "\n".join(chunk_lines), parse_mode="HTML")
+        except Exception as e:
+            logger.exception("Global link replace background job failed:")
+            try:
+                await msg.reply_text(f"❌ Scan/Edit me error aaya: {e}")
+            except Exception:
+                pass
+        finally:
+            cur = _active_replace_tasks.get(user_id)
+            if cur and cur.get("cancel_event") is cancel_event:
+                _active_replace_tasks.pop(user_id, None)
+
+    task = asyncio.create_task(_job())
+    _active_replace_tasks[user_id] = {"task": task, "cancel_event": cancel_event}
+    return task
 
 
 def _prompt_first_link_text() -> str:

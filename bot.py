@@ -191,6 +191,9 @@ def build_application(token: str):
     app = (
         ApplicationBuilder()
         .token(token)
+        .connect_timeout(15.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
         .post_init(post_init)
         .build()
     )
