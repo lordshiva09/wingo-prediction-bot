@@ -216,7 +216,7 @@ async def run_channel_session(bot, channel_cfg: dict, config: dict):
 
             # 1. Format and send prediction message
             pred_text, round_sent = format_prediction_message(live_ch)
-            await bot.send_message(chat_id=live_ch["channel_id"], text=pred_text)
+            await bot.send_message(chat_id=live_ch["channel_id"], text=pred_text, parse_mode="Markdown")
             channel_cfg["current_round"] = live_ch["current_round"]
             save_config(live_cfg)
             logger.info(f"[{channel_id}] Round {r_idx}/{rounds_count} (Period #{round_sent}) prediction sent.")

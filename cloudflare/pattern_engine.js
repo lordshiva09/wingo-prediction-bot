@@ -57,6 +57,15 @@ export function generatePredictionValues(state, mode = 'smart') {
   return { sizeDisplay, nextColor, emoji };
 }
 
+export function toBoldSans(value) {
+  return String(value ?? '').replace(/[A-Za-z0-9]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code >= 65 && code <= 90) return String.fromCodePoint(0x1D5D4 + (code - 65));
+    if (code >= 97 && code <= 122) return String.fromCodePoint(0x1D5EE + (code - 97));
+    return String.fromCodePoint(0x1D7EC + (code - 48));
+  });
+}
+
 export function formatPredictionMessage(channelCfg, patternStates) {
   const cid = String(channelCfg.channel_id);
   if (!patternStates[cid]) {
@@ -65,19 +74,18 @@ export function formatPredictionMessage(channelCfg, patternStates) {
   const state = patternStates[cid];
   const currentRound = Number(channelCfg.current_round ?? 500);
   const patternMode = channelCfg.pattern_mode || 'smart';
+  generatePredictionValues(state, patternMode);
 
-  const { sizeDisplay, nextColor, emoji } = generatePredictionValues(state, patternMode);
-  const colorDot = nextColor === 'GREEN' ? '🟢' : '🔴';
+  const rawTitle = String(channelCfg.game_title || '').trim();
+  const cleanTitle = (!rawTitle || rawTitle.toUpperCase() === 'WINGO 30 SEC')
+    ? 'WINGO 30S VIP'
+    : rawTitle.replace(/[*_`[]/g, '').toUpperCase();
+  const headerBold = toBoldSans(cleanTitle);
+  const boldRound = toBoldSans(currentRound);
 
   const message =
-    `👑━━━━━━━━━━━━━━━━━━━━👑\n` +
-    `   💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬 𝗦𝗘𝗖 𝗩𝗜𝗣 💎\n` +
-    `👑━━━━━━━━━━━━━━━━━━━━👑\n\n` +
-    `🎯 𝗥𝗼𝘂𝗻𝗱 𝗜𝗗   ➠  \`${currentRound}\`\n` +
-    `👉 𝗣𝗿𝗲𝗱𝗶𝗰𝘁𝗶𝗼𝗻  ➠  ${colorDot} **${sizeDisplay} (${nextColor} ${emoji})**\n` +
-    `💰 𝗙𝘂𝗻𝗱 𝗣𝗹𝗮𝗻   ➠  \`Level 1 (Use 3X Plan)\`\n\n` +
-    `━━━━━━━━━━━━━━━━━━━━━\n` +
-    `  🤑💸 𝗠𝗨𝗦𝗧 𝗦𝗘𝗡𝗗 𝗪𝗜𝗡 𝗣𝗥𝗢𝗢𝗙 💸🤑`;
+    `*💎 ${headerBold} 💎*\n\n` +
+    `*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ ${boldRound}*`;
 
   channelCfg.current_round = currentRound + 1;
   return { message, roundSent: currentRound };

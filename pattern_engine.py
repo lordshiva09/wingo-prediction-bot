@@ -84,43 +84,52 @@ def generate_prediction_values(state: dict, mode: str = "smart") -> Tuple[str, s
     return size_display, next_color, emoji
 
 
+def to_bold_sans(value) -> str:
+    """Converts ASCII letters/digits into Mathematical Sans-Serif Bold characters."""
+    out = []
+    for ch in str(value if value is not None else ""):
+        code = ord(ch)
+        if 65 <= code <= 90:
+            out.append(chr(0x1D5D4 + (code - 65)))
+        elif 97 <= code <= 122:
+            out.append(chr(0x1D5EE + (code - 97)))
+        elif 48 <= code <= 57:
+            out.append(chr(0x1D7EC + (code - 48)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     """
-    Formats the message in Option 1 (VIP Luxury Gold Style):
-    👑━━━━━━━━━━━━━━━━━━━━👑
-       💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬 𝗦𝗘𝗖 𝗩𝗜𝗣 💎
-    👑━━━━━━━━━━━━━━━━━━━━👑
+    Formats the prediction message in Classic Diamond VIP style (Period-only, full bold, no backticks):
+    *💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬𝗦 𝗩𝗜𝗣 💎*
 
-    🎯 𝗥𝗼𝘂𝗻𝗱 𝗜𝗗   ➠  `656`
-    👉 𝗣𝗿𝗲𝗱𝗶𝗰𝘁𝗶𝗼𝗻  ➠  🟢 **BIGGG (GREEN 💚)**
-    💰 𝗙𝘂𝗻𝗱 𝗣𝗹𝗮𝗻   ➠  `Level 1 (Use 3X Plan)`
-
-    ━━━━━━━━━━━━━━━━━━━━━
-      🤑💸 𝗠𝗨𝗦𝗧 𝗦𝗘𝗡𝗗 𝗪𝗜𝗡 𝗣𝗥𝗢𝗢𝗙 💸🤑
+    *🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ 𝟰𝟮𝟱*
     """
     channel_id = str(channel_cfg.get("channel_id"))
     state = get_channel_state(channel_id)
-    
+
     current_round = channel_cfg.get("current_round", 500)
-    game_title = channel_cfg.get("game_title", "WINGO 30 SEC")
+    raw_title = str(channel_cfg.get("game_title") or "").strip()
     pattern_mode = channel_cfg.get("pattern_mode", "smart")
-    
-    size_str, color_str, emoji = generate_prediction_values(state, pattern_mode)
-    color_dot = "🟢" if color_str == "GREEN" else "🔴"
-    
-    message = (
-        f"👑━━━━━━━━━━━━━━━━━━━━👑\n"
-        f"   💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬 𝗦𝗘𝗖 𝗩𝗜𝗣 💎\n"
-        f"👑━━━━━━━━━━━━━━━━━━━━👑\n\n"
-        f"🎯 𝗥𝗼𝘂𝗻𝗱 𝗜𝗗   ➠  `{current_round}`\n"
-        f"👉 𝗣𝗿𝗲𝗱𝗶𝗰𝘁𝗶𝗼𝗻  ➠  {color_dot} **{size_str} ({color_str} {emoji})**\n"
-        f"💰 𝗙𝘂𝗻𝗱 𝗣𝗹𝗮𝗻   ➠  `Level 1 (Use 3X Plan)`\n\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"  🤑💸 𝗠𝗨𝗦𝗧 𝗦𝗘𝗡𝗗 𝗪𝗜𝗡 𝗣𝗥𝗢𝗢𝗙 💸🤑"
+    generate_prediction_values(state, pattern_mode)
+
+    clean_title = (
+        "WINGO 30S VIP"
+        if (not raw_title or raw_title.upper() == "WINGO 30 SEC")
+        else "".join(c for c in raw_title.upper() if c not in "*_`[")
     )
-    
+    header_bold = to_bold_sans(clean_title)
+    bold_round = to_bold_sans(current_round)
+
+    message = (
+        f"*💎 {header_bold} 💎*\n\n"
+        f"*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ {bold_round}*"
+    )
+
     # Increment round for the next turn
     next_round = current_round + 1
     channel_cfg["current_round"] = next_round
-    
+
     return message, current_round
