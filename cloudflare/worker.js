@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import seedConfig from './seed-config.json' with { type: 'json' };
 import {
+  generateRandom3DigitStart,
   formatPredictionMessage,
   formatScorecardMessage
 } from './pattern_engine.js';
@@ -204,6 +205,12 @@ function getEffectiveChannelSettings(channelCfg, config) {
   const winRate = channelCfg.win_rate !== undefined && channelCfg.win_rate !== null
     ? Number(channelCfg.win_rate)
     : Number(sess.win_rate ?? 0.8);
+  const globalRandom = sess.random_round_mode !== undefined && sess.random_round_mode !== null
+    ? Boolean(sess.random_round_mode)
+    : true;
+  const randomRoundMode = channelCfg.random_round_mode !== undefined && channelCfg.random_round_mode !== null
+    ? Boolean(channelCfg.random_round_mode)
+    : globalRandom;
 
   const chStk = channelCfg.stickers || {};
   const globStk = config.stickers || {};
@@ -217,10 +224,68 @@ function getEffectiveChannelSettings(channelCfg, config) {
     roundWait,
     nextDelay,
     winRate,
+    randomRoundMode,
     stickers,
     prePost: channelCfg.pre_post || config.pre_post || {},
     postPost: channelCfg.post_post || config.post_post || {}
   };
+}
+
+function getGlobalRandomRoundMode(config) {
+  const sess = (config && config.session_settings) || {};
+  return sess.random_round_mode !== undefined && sess.random_round_mode !== null
+    ? Boolean(sess.random_round_mode)
+    : true;
+}
+
+function buildAdminStartPanel(config) {
+  const randomOn = getGlobalRandomRoundMode(config);
+  const modeLabel = randomOn
+    ? '🎲 ON (Random 3-Digit 100–994, 6 rounds +1)'
+    : '🎯 OFF (Manual `/setround`)';
+  const text =
+    '🤖 **WINGO 30 SEC Prediction Master Admin Panel**\n\n' +
+    '⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM\n' +
+    '📢 **Pre-Post:** 30 minute pehle (10:30 AM & 10:30 PM)\n' +
+    '🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n' +
+    `🔢 **Round Number Mode:** ${modeLabel}\n` +
+    '🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n' +
+    '📌 **Quick Admin Actions:**\n' +
+    '• `/autopost` - Custom Auto-Posts schedule & manage karein\n' +
+    '• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n' +
+    '• `/editposts` - Multiple channel posts ko ek saath edit karein\n' +
+    '• `/randomround` - Random 3-digit round (+1 × 6 rounds) ON/OFF karein\n' +
+    '• `/setprepost` - 30 min pehle wala post set karein\n' +
+    '• `/setpostpost` - Session end hone ke baad wala post set karein\n' +
+    '• `/status` - Bot live status aur upcoming schedule dekhein\n' +
+    '• `/settimes` - Session ke timing change karein (e.g. /settimes 11:00 16:00 23:00)\n' +
+    '• `/preview` - Saved posts aur stickers ka preview dekhein\n' +
+    '• `/startsession` - Abhi 6-round session start karein\n' +
+    '• `/help` - Sabhi commands ki list\n';
+
+  const keyboard = [
+    [
+      { text: '🚀 Start Session Now', callback_data: 'btn_start_session' },
+      { text: '📢 Send Pre-Post Now', callback_data: 'btn_send_prepost' }
+    ],
+    [
+      { text: '📆 Auto Posts', callback_data: 'btn_autopost' },
+      { text: '🔗 Replace Link / Edit Posts', callback_data: 'btn_editposts' }
+    ],
+    [
+      { text: '📊 Status & Schedule', callback_data: 'btn_status' },
+      { text: '👀 Preview Saved Posts', callback_data: 'btn_preview' }
+    ],
+    [
+      { text: '📋 Channels List', callback_data: 'btn_list_channels' },
+      { text: randomOn ? '🎲 Random 3-Digit: ON' : '🎯 Random 3-Digit: OFF', callback_data: 'btn_toggle_random_round' }
+    ],
+    [
+      { text: '⏸️ Pause All', callback_data: 'btn_pause_all' },
+      { text: '▶️ Resume All', callback_data: 'btn_resume_all' }
+    ]
+  ];
+  return { text, keyboard };
 }
 
 export class WingoBotDO extends DurableObject {
@@ -435,6 +500,11 @@ export class WingoBotDO extends DurableObject {
       return false;
     }
     const eff = getEffectiveChannelSettings(channelCfg, config);
+    if (eff.randomRoundMode) {
+      const startRound = generateRandom3DigitStart(eff.roundsCount);
+      channelCfg.current_round = startRound;
+      this.saveConfig(config);
+    }
     await this.upsertTask(taskId, 'session', Date.now() + 50, {
       channel_id: cid,
       step: 'pred',
@@ -442,7 +512,9 @@ export class WingoBotDO extends DurableObject {
       rounds_count: eff.roundsCount,
       wins: 0,
       losses: 0,
-      last_round_sent: null
+      last_round_sent: null,
+      random_round: eff.randomRoundMode,
+      start_round: Number(channelCfg.current_round ?? 500)
     });
     return true;
   }
@@ -1536,11 +1608,13 @@ export class WingoBotDO extends DurableObject {
       const wr = ch.win_rate !== undefined && ch.win_rate !== null
         ? `${(Number(ch.win_rate) * 100).toFixed(0)}%`
         : '80% (Global)';
+      const eff = getEffectiveChannelSettings(ch, cfg);
+      const rMode = eff.randomRoundMode ? '🎲 Random 3-Digit' : '🎯 Manual';
       lines.push(
         `**${i + 1}. ${ch.name || 'Channel'}**\n` +
         `• ID: \`${ch.channel_id}\` | Status: ${status}\n` +
         `• Game: \`${ch.game_title || 'WINGO 30 SEC'}\`\n` +
-        `• Current Round: \`${ch.current_round ?? 559}\`\n` +
+        `• Current Round: \`${ch.current_round ?? 559}\` (${rMode})\n` +
         `• Win Rate: \`${wr}\`\n`
       );
       keyboard.push([{ text: `⚙️ Customize: ${(ch.name || 'Channel').slice(0, 18)}`, callback_data: `manage_ch_${i}` }]);
@@ -1563,9 +1637,13 @@ export class WingoBotDO extends DurableObject {
     }
     const ch = channels[chIdx];
     const status = ch.is_active !== false ? '🟢 ACTIVE' : '🔴 PAUSED';
+    const eff = getEffectiveChannelSettings(ch, cfg);
     const wr = ch.win_rate !== undefined && ch.win_rate !== null
       ? `${(Number(ch.win_rate) * 100).toFixed(0)}%`
       : '80% (Global Default)';
+    const rndModeStr = ch.random_round_mode !== undefined && ch.random_round_mode !== null
+      ? (ch.random_round_mode ? '🎲 Random 3-Digit ON (Custom)' : '🎯 Manual /setround (Custom)')
+      : (eff.randomRoundMode ? '🎲 Random 3-Digit ON (Global)' : '🎯 Manual /setround (Global)');
     const customPre = ch.pre_post ? '✅ Custom Set' : '🌐 Global Default';
     const customEnd = ch.post_post ? '✅ Custom Set' : '🌐 Global Default';
     const customStk = ch.stickers ? '✅ Custom Set' : '🌐 Global Default';
@@ -1577,6 +1655,7 @@ export class WingoBotDO extends DurableObject {
       `• **Status:** ${status}\n` +
       `• **Game Title:** \`${ch.game_title || 'WINGO 30 SEC'}\`\n` +
       `• **Current Round:** \`${ch.current_round ?? 559}\`\n` +
+      `• **Round Mode:** ${rndModeStr}\n` +
       `• **Win Rate:** \`${wr}\`\n` +
       `• **Pre-Post (30m):** ${customPre}\n` +
       `• **End-Post:** ${customEnd}\n` +
@@ -1585,17 +1664,21 @@ export class WingoBotDO extends DurableObject {
       `👇 *Neeche button se is channel ko customize karein:*`;
 
     const toggleText = ch.is_active !== false ? '⏸️ Pause Channel' : '▶️ Resume Channel';
+    const rndBtnText = eff.randomRoundMode ? '🎲 Random 3-Digit: ON' : '🎯 Random 3-Digit: OFF';
     const keyboard = [
       [
         { text: '🎯 Set Round', callback_data: `ch_action_round_${chIdx}` },
-        { text: '🎲 Set Win Rate', callback_data: `ch_action_winrate_${chIdx}` }
+        { text: rndBtnText, callback_data: `ch_action_random_${chIdx}` }
       ],
       [
-        { text: '🎮 Game Title', callback_data: `ch_action_game_${chIdx}` },
-        { text: '🚀 Run Session Now', callback_data: `ch_action_run_${chIdx}` }
+        { text: '🎲 Set Win Rate', callback_data: `ch_action_winrate_${chIdx}` },
+        { text: '🎮 Game Title', callback_data: `ch_action_game_${chIdx}` }
       ],
       [
-        { text: toggleText, callback_data: `ch_action_toggle_${chIdx}` },
+        { text: '🚀 Run Session Now', callback_data: `ch_action_run_${chIdx}` },
+        { text: toggleText, callback_data: `ch_action_toggle_${chIdx}` }
+      ],
+      [
         { text: '🔙 Back to Channels', callback_data: 'btn_list_channels' }
       ]
     ];
@@ -1608,10 +1691,12 @@ export class WingoBotDO extends DurableObject {
 
   async sendStatusMessage(token, chatId, cfg) {
     const nowTs = Date.now();
+    const randomGlobal = getGlobalRandomRoundMode(cfg);
     const lines = [
       '🤖 **WINGO Prediction Bot Live Status**\n',
       `🕒 **Bot Server Time (IST):** \`${formatIstPretty(nowTs, true)}\``,
-      '🟢 **Status:** ONLINE & ACTIVE (Cloudflare 24/7)\n'
+      '🟢 **Status:** ONLINE & ACTIVE (Cloudflare 24/7)',
+      `🎲 **Round Mode:** ${randomGlobal ? '`Random 3-Digit ON` (100–994, 6 rounds +1)' : '`Manual (/setround)`'}\n`
     ];
 
     const activeCh = (cfg.channels || []).filter((c) => c.is_active !== false);
@@ -1728,43 +1813,11 @@ export class WingoBotDO extends DurableObject {
     const sess = this.loadAdminSessions();
 
     if (cmdName === 'start' || cmdName === 'admin') {
-      const welcomeText =
-        '🤖 **WINGO 30 SEC Prediction Master Admin Panel**\n\n' +
-        '⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM\n' +
-        '📢 **Pre-Post:** 30 minute pehle (10:30 AM & 10:30 PM)\n' +
-        '🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n' +
-        '🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n' +
-        '📌 **Quick Admin Actions:**\n' +
-        '• `/autopost` - Custom Auto-Posts schedule & manage karein\n' +
-        '• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n' +
-        '• `/editposts` - Multiple channel posts ko ek saath edit karein\n' +
-        '• `/setprepost` - 30 min pehle wala post set karein\n' +
-        '• `/setpostpost` - Session end hone ke baad wala post set karein\n' +
-        '• `/status` - Bot live status aur upcoming schedule dekhein\n' +
-        '• `/settimes` - Session ke timing change karein (e.g. /settimes 11:00 16:00 23:00)\n' +
-        '• `/preview` - Saved posts aur stickers ka preview dekhein\n' +
-        '• `/startsession` - Abhi 6-round session start karein\n' +
-        '• `/help` - Sabhi commands ki list\n';
-
-      const keyboard = [
-        [
-          { text: '🚀 Start Session Now', callback_data: 'btn_start_session' },
-          { text: '📢 Send Pre-Post Now', callback_data: 'btn_send_prepost' }
-        ],
-        [
-          { text: '📆 Auto Posts', callback_data: 'btn_autopost' },
-          { text: '🔗 Replace Link / Edit Posts', callback_data: 'btn_editposts' }
-        ],
-        [
-          { text: '📊 Status & Schedule', callback_data: 'btn_status' },
-          { text: '👀 Preview Saved Posts', callback_data: 'btn_preview' }
-        ],
-        [
-          { text: '📋 Channels List', callback_data: 'btn_list_channels' },
-          { text: '⏸️ Pause All', callback_data: 'btn_pause_all' }
-        ]
-      ];
-      await this.replyText(token, chatId, welcomeText, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: keyboard } });
+      const panel = buildAdminStartPanel(cfg);
+      await this.replyText(token, chatId, panel.text, {
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: panel.keyboard }
+      });
       return;
     }
 
@@ -1822,10 +1875,11 @@ export class WingoBotDO extends DurableObject {
         '• `/startsession [channel_id]` - 6 rounds ka session abhi start karein\n' +
         '• `/sendprepost [channel_id]` - Pre-session post turant test bhejein\n' +
         '• `/sendpostpost [channel_id]` - End-session post turant test bhejein\n\n' +
-        '4️⃣ **Channel Management:**\n' +
+        '4️⃣ **Channel & Round Management:**\n' +
         '• `/channels` - Configured channels list\n' +
         '• `/addchannel <channel_id> <starting_round> [name]` - Naya channel jodein\n' +
         '• `/delchannel <channel_id>` - Channel remove karein\n' +
+        '• `/randomround [on|off]` - Har session me random 3-digit start (100–994, 6 rounds +1) ON/OFF karein\n' +
         '• `/setround <channel_id> <number>` - Round number reset/update karein\n' +
         '• `/pause <channel_id>` / `/resume <channel_id>`\n';
       await this.replyText(token, chatId, helpText, { parse_mode: 'Markdown' });
@@ -2134,12 +2188,16 @@ export class WingoBotDO extends DurableObject {
         targets = [matched];
       }
       for (const ch of targets) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
         const started = await this.startChannelSession(ch, cfg);
+        const rangeInfo = eff.randomRoundMode
+          ? `\n🎲 **Random 3-Digit Rounds:** \`${ch.current_round}\` → \`${ch.current_round + eff.roundsCount - 1}\``
+          : '';
         await this.replyText(
           token,
           chatId,
           started
-            ? `🚀 Channel \`${ch.channel_id}\` (${ch.name || 'VIP'}) me 6-round session START ho raha hai...`
+            ? `🚀 Channel \`${ch.channel_id}\` (${ch.name || 'VIP'}) me ${eff.roundsCount}-round session START ho raha hai...${rangeInfo}`
             : `⚠️ Channel \`${ch.channel_id}\` me session already chal raha hai.`,
           { parse_mode: 'Markdown' }
         );
@@ -2252,7 +2310,95 @@ export class WingoBotDO extends DurableObject {
       }
       ch.current_round = newRound;
       this.saveConfig(cfg);
-      await this.replyText(token, chatId, `🎯 Channel \`${ch.name}\` ka round number set kar diya gaya: **${newRound}**`, { parse_mode: 'Markdown' });
+      const eff = getEffectiveChannelSettings(ch, cfg);
+      const modeNote = eff.randomRoundMode
+        ? '\n\nℹ️ *Note: Abhi Random 3-Digit Mode ON hai (har session me naya 100–994 number lega). Fixed number se chalane ke liye `/randomround off` karein.*'
+        : '';
+      await this.replyText(token, chatId, `🎯 Channel \`${ch.name}\` ka round number set kar diya gaya: **${newRound}**${modeNote}`, { parse_mode: 'Markdown' });
+      return;
+    }
+
+    if (cmdName === 'randomround' || cmdName === 'randomrounds') {
+      if (!args.length) {
+        const isOn = getGlobalRandomRoundMode(cfg);
+        const chLines = (cfg.channels || []).map((c) => {
+          const eff = getEffectiveChannelSettings(c, cfg);
+          return `• \`${c.name}\` (\`${c.channel_id}\`): ${eff.randomRoundMode ? '🎲 ON' : '🎯 OFF'}`;
+        });
+        await this.replyText(
+          token,
+          chatId,
+          `🎲 **Random 3-Digit Round Mode**\n\n` +
+          `• **Global Status:** ${isOn ? '🟢 ON (100–994 se start, 6 rounds continuously +1)' : '🔴 OFF (Manual `/setround`)'}\n` +
+          (chLines.length ? `\n**Channels:**\n${chLines.join('\n')}\n` : '\n') +
+          `\n**Commands:**\n` +
+          `• \`/randomround on\` ya \`/randomround off\` (Global)\n` +
+          `• \`/randomround <channel_id> on|off|auto\` (Per-channel)`,
+          {
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [[
+                {
+                  text: isOn ? '🔴 Global OFF Karein' : '🟢 Global ON Karein',
+                  callback_data: 'btn_toggle_random_global'
+                }
+              ]]
+            }
+          }
+        );
+        return;
+      }
+
+      const firstLow = args[0].toLowerCase();
+      if (['on', 'off', 'true', 'false', 'enable', 'disable'].includes(firstLow)) {
+        const enabled = ['on', 'true', 'enable'].includes(firstLow);
+        cfg.session_settings = cfg.session_settings || {};
+        cfg.session_settings.random_round_mode = enabled;
+        this.saveConfig(cfg);
+        await this.replyText(
+          token,
+          chatId,
+          enabled
+            ? '🎲 **Random 3-Digit Mode ON!** Ab har session random 3-digit (`100–994`) se start hoke lagatar 6 rounds `+1` chalega.'
+            : '🎯 **Random 3-Digit Mode OFF!** Ab sessions `/setround` ke number se chalenge.',
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
+
+      if (args.length >= 2) {
+        const ch = findChannel(cfg.channels, args[0]);
+        if (!ch) {
+          await this.replyText(token, chatId, `❌ Channel \`${args[0]}\` nahi mila.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        const valLow = args[1].toLowerCase();
+        if (valLow === 'auto' || valLow === 'global') {
+          delete ch.random_round_mode;
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `🌐 Channel \`${ch.name}\` ab Global Random Round setting use karega.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        if (['on', 'off', 'true', 'false'].includes(valLow)) {
+          const enabled = ['on', 'true'].includes(valLow);
+          ch.random_round_mode = enabled;
+          this.saveConfig(cfg);
+          await this.replyText(
+            token,
+            chatId,
+            `${enabled ? '🎲' : '🎯'} Channel \`${ch.name}\` me Random 3-Digit Mode **${enabled ? 'ON' : 'OFF'}** kar diya gaya.`,
+            { parse_mode: 'Markdown' }
+          );
+          return;
+        }
+      }
+
+      await this.replyText(
+        token,
+        chatId,
+        '⚠️ Format:\n• `/randomround on` ya `/randomround off`\n• `/randomround <channel_id> on|off|auto`',
+        { parse_mode: 'Markdown' }
+      );
       return;
     }
 
@@ -2760,12 +2906,16 @@ export class WingoBotDO extends DurableObject {
         return;
       }
       for (const ch of active) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
         const started = await this.startChannelSession(ch, cfg);
+        const rangeInfo = eff.randomRoundMode
+          ? `\n🎲 **Random 3-Digit Rounds:** \`${ch.current_round}\` → \`${ch.current_round + eff.roundsCount - 1}\``
+          : '';
         await this.replyText(
           token,
           chatId,
           started
-            ? `🚀 Channel \`${ch.channel_id}\` (${ch.name || 'VIP'}) me 6-round session START kiya ja raha hai...`
+            ? `🚀 Channel \`${ch.channel_id}\` (${ch.name || 'VIP'}) me ${eff.roundsCount}-round session START kiya ja raha hai...${rangeInfo}`
             : `⚠️ Channel \`${ch.channel_id}\` me session already chal raha hai.`,
           { parse_mode: 'Markdown' }
         );
@@ -2830,6 +2980,46 @@ export class WingoBotDO extends DurableObject {
       for (const ch of cfg.channels || []) ch.is_active = true;
       this.saveConfig(cfg);
       await this.replyText(token, chatId, '▶️ Sabhi channels resume kar diye gaye hain.');
+      return;
+    }
+
+    if (data === 'btn_toggle_random_round') {
+      const nextVal = !getGlobalRandomRoundMode(cfg);
+      cfg.session_settings = cfg.session_settings || {};
+      cfg.session_settings.random_round_mode = nextVal;
+      this.saveConfig(cfg);
+      const panel = buildAdminStartPanel(cfg);
+      await this.editMsgText(token, chatId, messageId, panel.text, {
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: panel.keyboard }
+      });
+      return;
+    }
+
+    if (data === 'btn_toggle_random_global') {
+      const nextVal = !getGlobalRandomRoundMode(cfg);
+      cfg.session_settings = cfg.session_settings || {};
+      cfg.session_settings.random_round_mode = nextVal;
+      this.saveConfig(cfg);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        nextVal
+          ? '🎲 **Random 3-Digit Mode: ON**\nHar session ab `100–994` random number se start hoke lagatar 6 rounds `+1` post karega.'
+          : '🎯 **Random 3-Digit Mode: OFF**\nAb sessions `/setround` ke number se chalenge.',
+        {
+          parse_mode: 'Markdown',
+          reply_markup: {
+            inline_keyboard: [[
+              {
+                text: nextVal ? '🔴 Global OFF Karein' : '🟢 Global ON Karein',
+                callback_data: 'btn_toggle_random_global'
+              }
+            ]]
+          }
+        }
+      );
       return;
     }
 
@@ -3086,15 +3276,31 @@ export class WingoBotDO extends DurableObject {
       const chIdx = parseInt(data.split('_')[3], 10);
       if (chIdx < (cfg.channels || []).length) {
         const ch = cfg.channels[chIdx];
+        const eff = getEffectiveChannelSettings(ch, cfg);
         const started = await this.startChannelSession(ch, cfg);
+        const rangeInfo = eff.randomRoundMode
+          ? `\n🎲 **Random 3-Digit Rounds:** \`${ch.current_round}\` → \`${ch.current_round + eff.roundsCount - 1}\``
+          : '';
         await this.replyText(
           token,
           chatId,
           started
-            ? `🚀 Channel \`${ch.name}\` (${ch.channel_id}) me session START ho gaya!`
+            ? `🚀 Channel \`${ch.name}\` (${ch.channel_id}) me session START ho gaya!${rangeInfo}`
             : `⚠️ Channel \`${ch.name}\` me session already chal raha hai.`,
           { parse_mode: 'Markdown' }
         );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_action_random_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx < (cfg.channels || []).length) {
+        const ch = cfg.channels[chIdx];
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        ch.random_round_mode = !eff.randomRoundMode;
+        this.saveConfig(cfg);
+        await this.renderChannelMenu(token, chatId, messageId, chIdx, cfg);
       }
       return;
     }

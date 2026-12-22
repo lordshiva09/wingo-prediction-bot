@@ -10,7 +10,8 @@ from session_manager import (
     run_channel_session,
     send_custom_post,
     send_result_sticker,
-    broadcast_autopost
+    broadcast_autopost,
+    get_effective_channel_settings
 )
 from post_editor import (
     parse_telegram_post_links,
@@ -161,26 +162,31 @@ def _extract_post_refs_from_message(msg) -> list:
     return links
 
 
-# --- COMMAND HANDLERS ---
+def _get_global_random_round_mode(config: dict) -> bool:
+    sess = (config or {}).get("session_settings", {})
+    val = sess.get("random_round_mode")
+    return bool(val) if val is not None else True
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    config = load_config()
 
-    if not is_admin(user_id, config):
-        await update.message.reply_text("⛔ Aap is bot ke admin nahi hain.")
-        return
-
+def _build_start_panel(config: dict):
+    random_on = _get_global_random_round_mode(config)
+    mode_label = (
+        "🎲 ON (Random 3-Digit 100–994, 6 rounds +1)"
+        if random_on
+        else "🎯 OFF (Manual `/setround`)"
+    )
     welcome_text = (
         "🤖 **WINGO 30 SEC Prediction Master Admin Panel**\n\n"
         "⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM\n"
         "📢 **Pre-Post:** 30 minute pehle (10:30 AM & 10:30 PM)\n"
         "🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n"
+        f"🔢 **Round Number Mode:** {mode_label}\n"
         "🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n"
         "📌 **Quick Admin Actions:**\n"
         "• `/autopost` - Custom Auto-Posts schedule & manage karein\n"
         "• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n"
         "• `/editposts` - Multiple channel posts ko ek saath edit karein\n"
+        "• `/randomround` - Random 3-digit round (+1 × 6 rounds) ON/OFF karein\n"
         "• `/setprepost` - 30 min pehle wala post set karein\n"
         "• `/setpostpost` - Session end hone ke baad wala post set karein\n"
         "• `/status` - Bot live status aur upcoming schedule dekhein\n"
@@ -189,7 +195,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/startsession` - Abhi 6-round session start karein\n"
         "• `/help` - Sabhi commands ki list\n"
     )
-
     keyboard = [
         [
             InlineKeyboardButton("🚀 Start Session Now", callback_data="btn_start_session"),
@@ -205,10 +210,27 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton("📋 Channels List", callback_data="btn_list_channels"),
-            InlineKeyboardButton("⏸️ Pause All", callback_data="btn_pause_all")
+            InlineKeyboardButton("🎲 Random 3-Digit: ON" if random_on else "🎯 Random 3-Digit: OFF", callback_data="btn_toggle_random_round")
+        ],
+        [
+            InlineKeyboardButton("⏸️ Pause All", callback_data="btn_pause_all"),
+            InlineKeyboardButton("▶️ Resume All", callback_data="btn_resume_all")
         ]
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    return welcome_text, InlineKeyboardMarkup(keyboard)
+
+
+# --- COMMAND HANDLERS ---
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    config = load_config()
+
+    if not is_admin(user_id, config):
+        await update.message.reply_text("⛔ Aap is bot ke admin nahi hain.")
+        return
+
+    welcome_text, reply_markup = _build_start_panel(config)
     await update.message.reply_text(welcome_text, parse_mode="Markdown", reply_markup=reply_markup)
 
 
@@ -226,10 +248,12 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now_ist = datetime.datetime.now(IST)
     jobs = context.job_queue.jobs() if context.job_queue else []
 
+    random_global = _get_global_random_round_mode(config)
     lines = [
         "🤖 **WINGO Prediction Bot Live Status**\n",
         f"🕒 **Bot Server Time (IST):** `{now_ist.strftime('%d-%b-%Y %I:%M:%S %p')}`",
-        "🟢 **Status:** ONLINE & ACTIVE\n"
+        "🟢 **Status:** ONLINE & ACTIVE",
+        f"🎲 **Round Mode:** {'`Random 3-Digit ON` (100–994, 6 rounds +1)' if random_global else '`Manual (/setround)`'}\n"
     ]
 
     channels = config.get("channels", [])
@@ -337,10 +361,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/startsession [channel_id]` - 6 rounds ka session abhi start karein\n"
         "• `/sendprepost [channel_id]` - Pre-session post turant test bhejein\n"
         "• `/sendpostpost [channel_id]` - End-session post turant test bhejein\n\n"
-        "4️⃣ **Channel Management:**\n"
+        "4️⃣ **Channel & Round Management:**\n"
         "• `/channels` - Configured channels list\n"
         "• `/addchannel <channel_id> <starting_round> [name]` - Naya channel jodein\n"
         "• `/delchannel <channel_id>` - Channel remove karein\n"
+        "• `/randomround [on|off]` - Har session me random 3-digit start (100–994, 6 rounds +1) ON/OFF karein\n"
         "• `/setround <channel_id> <number>` - Round number reset/update karein\n"
         "• `/pause <channel_id>` / `/resume <channel_id>`\n"
     )
@@ -1572,11 +1597,13 @@ async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for i, ch in enumerate(channels):
         status = "🟢 ACTIVE" if ch.get("is_active", True) else "🔴 PAUSED"
         wr = f"{float(ch.get('win_rate', 0.8))*100:.0f}%" if ch.get("win_rate") is not None else "80% (Global)"
+        eff = get_effective_channel_settings(ch, config)
+        rmode = "🎲 Random 3-Digit" if eff["random_round_mode"] else "🎯 Manual"
         lines.append(
             f"**{i+1}. {ch.get('name', 'Channel')}**\n"
             f"• ID: `{ch.get('channel_id')}` | Status: {status}\n"
             f"• Game: `{ch.get('game_title', 'WINGO 30 SEC')}`\n"
-            f"• Current Round: `{ch.get('current_round', 559)}`\n"
+            f"• Current Round: `{ch.get('current_round', 559)}` ({rmode})\n"
             f"• Win Rate: `{wr}`\n"
         )
         # Add button to customize this specific channel
@@ -1696,7 +1723,73 @@ async def set_round_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ch["current_round"] = new_round
     save_config(config)
-    await update.message.reply_text(f"🎯 Channel `{ch.get('name')}` ka round number set kar diya gaya: **{new_round}**", parse_mode="Markdown")
+    eff = get_effective_channel_settings(ch, config)
+    mode_note = (
+        "\n\nℹ️ *Note: Abhi Random 3-Digit Mode ON hai (har session me naya 100–994 number lega). Fixed number se chalane ke liye `/randomround off` karein.*"
+        if eff["random_round_mode"]
+        else ""
+    )
+    await update.message.reply_text(f"🎯 Channel `{ch.get('name')}` ka round number set kar diya gaya: **{new_round}**{mode_note}", parse_mode="Markdown")
+
+
+async def random_round_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    config = load_config()
+    if not is_admin(user_id, config):
+        return
+
+    args = context.args or []
+    if not args:
+        is_on = _get_global_random_round_mode(config)
+        ch_lines = []
+        for c in config.get("channels", []):
+            eff = get_effective_channel_settings(c, config)
+            ch_lines.append(f"• `{c.get('name')}` (`{c.get('channel_id')}`): {'🎲 ON' if eff['random_round_mode'] else '🎯 OFF'}")
+        body = (
+            "🎲 **Random 3-Digit Round Mode**\n\n"
+            f"• **Global Status:** {'🟢 ON (100–994 se start, 6 rounds continuously +1)' if is_on else '🔴 OFF (Manual `/setround`)'}\n"
+            + ("\n**Channels:**\n" + "\n".join(ch_lines) + "\n" if ch_lines else "\n")
+            + "\n**Commands:**\n• `/randomround on` ya `/randomround off` (Global)\n• `/randomround <channel_id> on|off|auto` (Per-channel)"
+        )
+        kb = [[InlineKeyboardButton("🔴 Global OFF Karein" if is_on else "🟢 Global ON Karein", callback_data="btn_toggle_random_global")]]
+        await update.message.reply_text(body, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    first_low = args[0].lower()
+    if first_low in ("on", "off", "true", "false", "enable", "disable"):
+        enabled = first_low in ("on", "true", "enable")
+        config.setdefault("session_settings", {})["random_round_mode"] = enabled
+        save_config(config)
+        msg = (
+            "🎲 **Random 3-Digit Mode ON!** Ab har session random 3-digit (`100–994`) se start hoke lagatar 6 rounds `+1` chalega."
+            if enabled
+            else "🎯 **Random 3-Digit Mode OFF!** Ab sessions `/setround` ke number se chalenge."
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+
+    if len(args) >= 2:
+        ch = find_channel(config.get("channels", []), args[0].strip())
+        if not ch:
+            await update.message.reply_text(f"❌ Channel `{args[0]}` nahi mila.", parse_mode="Markdown")
+            return
+        val_low = args[1].lower()
+        if val_low in ("auto", "global"):
+            ch.pop("random_round_mode", None)
+            save_config(config)
+            await update.message.reply_text(f"🌐 Channel `{ch.get('name')}` ab Global Random Round setting use karega.", parse_mode="Markdown")
+            return
+        if val_low in ("on", "off", "true", "false"):
+            enabled = val_low in ("on", "true")
+            ch["random_round_mode"] = enabled
+            save_config(config)
+            await update.message.reply_text(
+                f"{'🎲' if enabled else '🎯'} Channel `{ch.get('name')}` me Random 3-Digit Mode **{'ON' if enabled else 'OFF'}** kar diya gaya.",
+                parse_mode="Markdown"
+            )
+            return
+
+    await update.message.reply_text("⚠️ Format:\n• `/randomround on` ya `/randomround off`\n• `/randomround <channel_id> on|off|auto`", parse_mode="Markdown")
 
 
 async def set_winrate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1759,8 +1852,13 @@ async def render_channel_menu(query, ch_idx: int, config: dict):
         await query.edit_message_text("❌ Channel nahi mila.")
         return
     ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
     status = "🟢 ACTIVE" if ch.get("is_active", True) else "🔴 PAUSED"
     wr = f"{float(ch.get('win_rate', 0.8))*100:.0f}%" if ch.get("win_rate") is not None else "80% (Global Default)"
+    if ch.get("random_round_mode") is not None:
+        rnd_mode_str = "🎲 Random 3-Digit ON (Custom)" if ch["random_round_mode"] else "🎯 Manual /setround (Custom)"
+    else:
+        rnd_mode_str = "🎲 Random 3-Digit ON (Global)" if eff["random_round_mode"] else "🎯 Manual /setround (Global)"
     custom_pre = "✅ Custom Set" if ch.get("pre_post") else "🌐 Global Default"
     custom_end = "✅ Custom Set" if ch.get("post_post") else "🌐 Global Default"
     custom_stk = "✅ Custom Set" if ch.get("stickers") else "🌐 Global Default"
@@ -1772,6 +1870,7 @@ async def render_channel_menu(query, ch_idx: int, config: dict):
         f"• **Status:** {status}\n"
         f"• **Game Title:** `{ch.get('game_title', 'WINGO 30 SEC')}`\n"
         f"• **Current Round:** `{ch.get('current_round', 559)}`\n"
+        f"• **Round Mode:** {rnd_mode_str}\n"
         f"• **Win Rate:** `{wr}`\n"
         f"• **Pre-Post (30m):** {custom_pre}\n"
         f"• **End-Post:** {custom_end}\n"
@@ -1781,17 +1880,21 @@ async def render_channel_menu(query, ch_idx: int, config: dict):
     )
 
     toggle_btn_text = "⏸️ Pause Channel" if ch.get("is_active", True) else "▶️ Resume Channel"
+    rnd_btn_text = "🎲 Random 3-Digit: ON" if eff["random_round_mode"] else "🎯 Random 3-Digit: OFF"
     keyboard = [
         [
             InlineKeyboardButton("🎯 Set Round", callback_data=f"ch_action_round_{ch_idx}"),
-            InlineKeyboardButton("🎲 Set Win Rate", callback_data=f"ch_action_winrate_{ch_idx}")
+            InlineKeyboardButton(rnd_btn_text, callback_data=f"ch_action_random_{ch_idx}")
         ],
         [
-            InlineKeyboardButton("🎮 Game Title", callback_data=f"ch_action_game_{ch_idx}"),
-            InlineKeyboardButton("🚀 Run Session Now", callback_data=f"ch_action_run_{ch_idx}")
+            InlineKeyboardButton("🎲 Set Win Rate", callback_data=f"ch_action_winrate_{ch_idx}"),
+            InlineKeyboardButton("🎮 Game Title", callback_data=f"ch_action_game_{ch_idx}")
         ],
         [
-            InlineKeyboardButton(toggle_btn_text, callback_data=f"ch_action_toggle_{ch_idx}"),
+            InlineKeyboardButton("🚀 Run Session Now", callback_data=f"ch_action_run_{ch_idx}"),
+            InlineKeyboardButton(toggle_btn_text, callback_data=f"ch_action_toggle_{ch_idx}")
+        ],
+        [
             InlineKeyboardButton("🔙 Back to Channels", callback_data="btn_list_channels")
         ]
     ]
@@ -1898,6 +2001,25 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             ch["is_active"] = True
         save_config(config)
         await query.message.reply_text("▶️ Sabhi channels resume kar diye gaye hain.")
+
+    elif data == "btn_toggle_random_round":
+        next_val = not _get_global_random_round_mode(config)
+        config.setdefault("session_settings", {})["random_round_mode"] = next_val
+        save_config(config)
+        panel_text, panel_markup = _build_start_panel(config)
+        await query.edit_message_text(panel_text, parse_mode="Markdown", reply_markup=panel_markup)
+
+    elif data == "btn_toggle_random_global":
+        next_val = not _get_global_random_round_mode(config)
+        config.setdefault("session_settings", {})["random_round_mode"] = next_val
+        save_config(config)
+        kb = [[InlineKeyboardButton("🔴 Global OFF Karein" if next_val else "🟢 Global ON Karein", callback_data="btn_toggle_random_global")]]
+        msg = (
+            "🎲 **Random 3-Digit Mode: ON**\nHar session ab `100–994` random number se start hoke lagatar 6 rounds `+1` post karega."
+            if next_val
+            else "🎯 **Random 3-Digit Mode: OFF**\nAb sessions `/setround` ke number se chalenge."
+        )
+        await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
     elif data == "set_sticker_win":
         stk_id = _temp_sticker_cache.get(user_id)
@@ -2083,6 +2205,16 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         channels = config.get("channels", [])
         if ch_idx < len(channels):
             channels[ch_idx]["is_active"] = not channels[ch_idx].get("is_active", True)
+            save_config(config)
+            await render_channel_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_random_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if ch_idx < len(channels):
+            ch = channels[ch_idx]
+            eff = get_effective_channel_settings(ch, config)
+            ch["random_round_mode"] = not eff["random_round_mode"]
             save_config(config)
             await render_channel_menu(query, ch_idx, config)
 

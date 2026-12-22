@@ -4,6 +4,14 @@ from typing import Dict, Tuple
 # Channel state memory (to remember previous results for pattern recognition/trends)
 _channel_states: Dict[str, dict] = {}
 
+
+def generate_random_3digit_start(rounds_count: int = 6) -> int:
+    """Returns a random 3-digit start ID so all consecutive (+1) session rounds stay <= 999."""
+    count = max(1, min(900, int(rounds_count or 6)))
+    min_start = 100
+    max_start = max(min_start, 1000 - count)
+    return random.randint(min_start, max_start)
+
 def get_channel_state(channel_id: str) -> dict:
     if channel_id not in _channel_states:
         _channel_states[channel_id] = {

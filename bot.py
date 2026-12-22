@@ -31,6 +31,7 @@ from admin_panel import (
     add_channel_command,
     del_channel_command,
     set_round_command,
+    random_round_command,
     pause_command,
     resume_command,
     preview_command,
@@ -226,6 +227,7 @@ def build_application(token: str):
     app.add_handler(CommandHandler("addchannel", add_channel_command))
     app.add_handler(CommandHandler("delchannel", del_channel_command))
     app.add_handler(CommandHandler("setround", set_round_command))
+    app.add_handler(CommandHandler(["randomround", "randomrounds"], random_round_command))
     app.add_handler(CommandHandler("setwinrate", set_winrate_command))
     app.add_handler(CommandHandler("setgametitle", set_gametitle_command))
     app.add_handler(CommandHandler("pause", pause_command))

@@ -1,3 +1,11 @@
+export function generateRandom3DigitStart(roundsCount = 6) {
+  const count = Math.max(1, Math.min(900, Number(roundsCount) || 6));
+  const minStart = 100;
+  // Keep all sequential (+1) rounds inside 3-digit bounds (<= 999) when possible.
+  const maxStart = Math.max(minStart, 1000 - count);
+  return minStart + Math.floor(Math.random() * (maxStart - minStart + 1));
+}
+
 export function createInitialChannelState() {
   return {
     last_size: 'BIG',

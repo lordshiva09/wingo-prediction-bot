@@ -3,7 +3,7 @@ import random
 import logging
 from typing import Set
 from telegram.error import BadRequest
-from pattern_engine import format_prediction_message
+from pattern_engine import format_prediction_message, generate_random_3digit_start
 from config import save_config, load_config
 from post_editor import record_tracked_post, extract_urls_from_snapshot
 
@@ -28,6 +28,12 @@ def get_effective_channel_settings(channel_cfg: dict, config: dict) -> dict:
     ch_wr = channel_cfg.get("win_rate")
     win_rate = float(ch_wr) if ch_wr is not None else float(session_cfg.get("win_rate", 0.80))
 
+    # Random 3-digit round start mode (ON by default unless explicitly false)
+    glob_rand = session_cfg.get("random_round_mode")
+    global_random = bool(glob_rand) if glob_rand is not None else True
+    ch_rand = channel_cfg.get("random_round_mode")
+    random_round_mode = bool(ch_rand) if ch_rand is not None else global_random
+
     # Stickers: per-channel override or global
     ch_stk = channel_cfg.get("stickers") or {}
     glob_stk = config.get("stickers") or {}
@@ -45,6 +51,7 @@ def get_effective_channel_settings(channel_cfg: dict, config: dict) -> dict:
         "round_wait": round_wait,
         "next_delay": next_delay,
         "win_rate": win_rate,
+        "random_round_mode": random_round_mode,
         "stickers": stickers_cfg,
         "pre_post": pre_post,
         "post_post": post_post
@@ -181,6 +188,19 @@ async def run_channel_session(bot, channel_cfg: dict, config: dict):
     losses_count = 0
 
     try:
+        if eff["random_round_mode"]:
+            start_round = generate_random_3digit_start(rounds_count)
+            live_cfg = load_config()
+            live_ch = next(
+                (c for c in live_cfg.get("channels", []) if str(c.get("channel_id")) == channel_id),
+                None
+            )
+            if live_ch is not None:
+                live_ch["current_round"] = start_round
+                save_config(live_cfg)
+            channel_cfg["current_round"] = start_round
+            logger.info(f"[{channel_id}] Random 3-digit start assigned: {start_round} -> {start_round + rounds_count - 1}")
+
         for r_idx in range(1, rounds_count + 1):
             # Reload fresh settings before each round so live edits aren't lost
             live_cfg = load_config()

@@ -27,6 +27,7 @@
     "round_wait_seconds": 30,
     "next_round_delay": 5,
     "win_rate": 0.8,
+    "random_round_mode": true,
     "session_times": [
       "11:00",
       "23:00"
