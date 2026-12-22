@@ -1,0 +1,5 @@
+{
+  "name": "wingo-prediction-bot-cloudflare",
+  "private": true,
+  "type": "module"
+}

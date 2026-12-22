@@ -4,3 +4,5 @@ __pycache__/
 *.log
 .DS_Store
 tracked_posts.json
+.wrangler/
+node_modules/

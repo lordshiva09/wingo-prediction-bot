@@ -1,0 +1,53 @@
+{
+  "admin_ids": [
+    8368559177
+  ],
+  "channels": [
+    {
+      "channel_id": "-1003808999105",
+      "name": "Shreewin Prediction",
+      "game_title": "WINGO 30 SEC",
+      "interval_seconds": 30,
+      "current_round": 698,
+      "pattern_mode": "smart",
+      "is_active": true
+    },
+    {
+      "channel_id": "-1002073987044",
+      "name": "6eClub Prediction",
+      "game_title": "WINGO 30 SEC",
+      "interval_seconds": 30,
+      "current_round": 917,
+      "pattern_mode": "smart",
+      "is_active": true
+    }
+  ],
+  "session_settings": {
+    "rounds_per_session": 6,
+    "round_wait_seconds": 30,
+    "next_round_delay": 5,
+    "win_rate": 0.8,
+    "session_times": [
+      "11:00",
+      "23:00"
+    ],
+    "pre_post_minutes_before": 30
+  },
+  "pre_post": {
+    "type": "text",
+    "file_id": null,
+    "caption": null,
+    "text": "📊STEP 1➡️REGISTER USING MY LINK 🔄\n\n🔄STEP 2➡️DEPOSIT 500-1200 🔥\n\n💥REGISTER NOW 🔥\n\nhttps://www.ts777.live/#/register?invitationCode=538762973187"
+  },
+  "post_post": {
+    "type": "sticker",
+    "file_id": "CAACAgUAAxkBAAOnawJ5UKJQ34oPwj6fwI_L6KfKPPUAAkITAAJmp9hXLYJ8l57rO9Y9BA",
+    "caption": null,
+    "text": null
+  },
+  "stickers": {
+    "win_sticker_id": "CAACAgUAAxkBAAObawJ2ivomDCbwHdwqpdrilfWQCOoAAmoSAAL2IslWYpFBlKEWcp89BA",
+    "loss_sticker_id": "CAACAgIAAxkBAAOZawJudUwXBdTavDZjqVyDK3iMdqMAArgAA_cCyA9GC5y04k4LOD0E"
+  },
+  "auto_posts": []
+}
