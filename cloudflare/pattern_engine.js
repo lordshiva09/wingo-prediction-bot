@@ -74,7 +74,8 @@ export function formatPredictionMessage(channelCfg, patternStates) {
   const state = patternStates[cid];
   const currentRound = Number(channelCfg.current_round ?? 500);
   const patternMode = channelCfg.pattern_mode || 'smart';
-  generatePredictionValues(state, patternMode);
+  const { nextColor } = generatePredictionValues(state, patternMode);
+  const colorEmoji = nextColor === 'GREEN' ? '🟢' : '🔴';
 
   const rawTitle = String(channelCfg.game_title || '').trim();
   const cleanTitle = (!rawTitle || rawTitle.toUpperCase() === 'WINGO 30 SEC')
@@ -89,7 +90,7 @@ export function formatPredictionMessage(channelCfg, patternStates) {
   const message =
     `*💎 ${headerBold} 💎*\n\n` +
     `*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ ${boldRound}*\n` +
-    `*🔥 ${boldBetLabel} ➠ ${boldBetSide}*`;
+    `*🔥 ${boldBetLabel} ➠ ${boldBetSide} ${colorEmoji}*`;
 
   channelCfg.current_round = currentRound + 1;
   return { message, roundSent: currentRound };

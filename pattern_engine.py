@@ -106,7 +106,7 @@ def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     *💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬𝗦 𝗩𝗜𝗣 💎*
 
     *🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ 𝟰𝟮𝟱*
-    *🔥 𝗕𝗲𝘁 𝗢𝗻 ➠ 𝗕𝗜𝗚*
+    *🔥 𝗕𝗲𝘁 𝗢𝗻 ➠ 𝗕𝗜𝗚 🟢*
     """
     channel_id = str(channel_cfg.get("channel_id"))
     state = get_channel_state(channel_id)
@@ -114,7 +114,8 @@ def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     current_round = channel_cfg.get("current_round", 500)
     raw_title = str(channel_cfg.get("game_title") or "").strip()
     pattern_mode = channel_cfg.get("pattern_mode", "smart")
-    generate_prediction_values(state, pattern_mode)
+    _size_str, color_str, _emoji = generate_prediction_values(state, pattern_mode)
+    color_dot = "🟢" if color_str == "GREEN" else "🔴"
 
     clean_title = (
         "WINGO 30S VIP"
@@ -130,7 +131,7 @@ def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     message = (
         f"*💎 {header_bold} 💎*\n\n"
         f"*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ {bold_round}*\n"
-        f"*🔥 {bold_bet_label} ➠ {bold_bet_side}*"
+        f"*🔥 {bold_bet_label} ➠ {bold_bet_side} {color_dot}*"
     )
 
     # Increment round for the next turn
