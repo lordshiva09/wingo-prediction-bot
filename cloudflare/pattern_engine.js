@@ -82,10 +82,14 @@ export function formatPredictionMessage(channelCfg, patternStates) {
     : rawTitle.replace(/[*_`[]/g, '').toUpperCase();
   const headerBold = toBoldSans(cleanTitle);
   const boldRound = toBoldSans(currentRound);
+  const betSide = state.last_size === 'SMALL' ? 'SMALL' : 'BIG';
+  const boldBetLabel = toBoldSans('Bet On');
+  const boldBetSide = toBoldSans(betSide);
 
   const message =
     `*💎 ${headerBold} 💎*\n\n` +
-    `*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ ${boldRound}*`;
+    `*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ ${boldRound}*\n` +
+    `*🔥 ${boldBetLabel} ➠ ${boldBetSide}*`;
 
   channelCfg.current_round = currentRound + 1;
   return { message, roundSent: currentRound };

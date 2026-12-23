@@ -102,10 +102,11 @@ def to_bold_sans(value) -> str:
 
 def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     """
-    Formats the prediction message in Classic Diamond VIP style (Period-only, full bold, no backticks):
+    Formats the prediction message in Classic Diamond VIP style (full bold, no backticks):
     *💎 𝗪𝗜𝗡𝗚𝗢 𝟯𝟬𝗦 𝗩𝗜𝗣 💎*
 
     *🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ 𝟰𝟮𝟱*
+    *🔥 𝗕𝗲𝘁 𝗢𝗻 ➠ 𝗕𝗜𝗚*
     """
     channel_id = str(channel_cfg.get("channel_id"))
     state = get_channel_state(channel_id)
@@ -122,10 +123,14 @@ def format_prediction_message(channel_cfg: dict) -> Tuple[str, int]:
     )
     header_bold = to_bold_sans(clean_title)
     bold_round = to_bold_sans(current_round)
+    bet_side = "SMALL" if state.get("last_size") == "SMALL" else "BIG"
+    bold_bet_label = to_bold_sans("Bet On")
+    bold_bet_side = to_bold_sans(bet_side)
 
     message = (
         f"*💎 {header_bold} 💎*\n\n"
-        f"*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ {bold_round}*"
+        f"*🎯 𝗣𝗲𝗿𝗶𝗼𝗱 ➠ {bold_round}*\n"
+        f"*🔥 {bold_bet_label} ➠ {bold_bet_side}*"
     )
 
     # Increment round for the next turn
