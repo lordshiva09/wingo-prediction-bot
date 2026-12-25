@@ -20,19 +20,32 @@ def get_effective_channel_settings(channel_cfg: dict, config: dict) -> dict:
     Allows customizing each channel independently!
     """
     session_cfg = config.get("session_settings", {})
-    rounds_count = int(channel_cfg.get("rounds_per_session") or session_cfg.get("rounds_per_session", 6))
-    round_wait = int(channel_cfg.get("interval_seconds") or session_cfg.get("round_wait_seconds", 30))
-    next_delay = int(channel_cfg.get("next_round_delay") or session_cfg.get("next_round_delay", 5))
-    
+    has_custom_rounds = channel_cfg.get("rounds_per_session") is not None
+    has_custom_wait = channel_cfg.get("interval_seconds") is not None
+    has_custom_delay = channel_cfg.get("next_round_delay") is not None
+    has_custom_wr = channel_cfg.get("win_rate") is not None
+    has_custom_rand = channel_cfg.get("random_round_mode") is not None
+    has_custom_times = isinstance(channel_cfg.get("session_times"), list)
+    has_custom_offset = channel_cfg.get("pre_post_minutes_before") is not None
+
+    rounds_count = int(channel_cfg["rounds_per_session"] if has_custom_rounds else session_cfg.get("rounds_per_session", 6))
+    round_wait = int(channel_cfg["interval_seconds"] if has_custom_wait else session_cfg.get("round_wait_seconds", 30))
+    next_delay = int(channel_cfg["next_round_delay"] if has_custom_delay else session_cfg.get("next_round_delay", 5))
+
     # Win rate: per-channel override or global (default 0.80)
-    ch_wr = channel_cfg.get("win_rate")
-    win_rate = float(ch_wr) if ch_wr is not None else float(session_cfg.get("win_rate", 0.80))
+    win_rate = float(channel_cfg["win_rate"]) if has_custom_wr else float(session_cfg.get("win_rate", 0.80))
 
     # Random 3-digit round start mode (ON by default unless explicitly false)
     glob_rand = session_cfg.get("random_round_mode")
     global_random = bool(glob_rand) if glob_rand is not None else True
-    ch_rand = channel_cfg.get("random_round_mode")
-    random_round_mode = bool(ch_rand) if ch_rand is not None else global_random
+    random_round_mode = bool(channel_cfg["random_round_mode"]) if has_custom_rand else global_random
+
+    # Session times & pre-post offset (per-channel or global)
+    raw_times = channel_cfg["session_times"] if has_custom_times else session_cfg.get("session_times", ["11:00", "23:00"])
+    session_times = list(dict.fromkeys(str(t).strip() for t in (raw_times or []) if str(t).strip()))
+    pre_post_minutes_before = int(
+        channel_cfg["pre_post_minutes_before"] if has_custom_offset else session_cfg.get("pre_post_minutes_before", 30)
+    )
 
     # Stickers: per-channel override or global
     ch_stk = channel_cfg.get("stickers") or {}
@@ -54,7 +67,20 @@ def get_effective_channel_settings(channel_cfg: dict, config: dict) -> dict:
         "random_round_mode": random_round_mode,
         "stickers": stickers_cfg,
         "pre_post": pre_post,
-        "post_post": post_post
+        "post_post": post_post,
+        "session_times": session_times,
+        "pre_post_minutes_before": pre_post_minutes_before,
+        "pattern_mode": channel_cfg.get("pattern_mode", "smart"),
+        "has_custom_rounds": has_custom_rounds,
+        "has_custom_wait": has_custom_wait,
+        "has_custom_win_rate": has_custom_wr,
+        "has_custom_random": has_custom_rand,
+        "has_custom_times": has_custom_times,
+        "has_custom_offset": has_custom_offset,
+        "has_custom_pre_post": bool(channel_cfg.get("pre_post")),
+        "has_custom_post_post": bool(channel_cfg.get("post_post")),
+        "has_custom_win_sticker": bool(ch_stk.get("win_sticker_id")),
+        "has_custom_loss_sticker": bool(ch_stk.get("loss_sticker_id")),
     }
 
 
@@ -217,8 +243,16 @@ async def run_channel_session(bot, channel_cfg: dict, config: dict):
             # 1. Format and send prediction message
             pred_text, round_sent = format_prediction_message(live_ch)
             await bot.send_message(chat_id=live_ch["channel_id"], text=pred_text, parse_mode="Markdown")
+            # Reload fresh config after await so concurrent channels or admin edits aren't overwritten
+            fresh_cfg = load_config()
+            fresh_ch = next(
+                (c for c in fresh_cfg.get("channels", []) if str(c.get("channel_id")) == channel_id),
+                None
+            )
+            if fresh_ch is not None:
+                fresh_ch["current_round"] = live_ch["current_round"]
+                save_config(fresh_cfg)
             channel_cfg["current_round"] = live_ch["current_round"]
-            save_config(live_cfg)
             logger.info(f"[{channel_id}] Round {r_idx}/{rounds_count} (Period #{round_sent}) prediction sent.")
 
             # 2. Wait for round duration (e.g. 30 seconds for Wingo 30s)
@@ -242,15 +276,24 @@ async def run_channel_session(bot, channel_cfg: dict, config: dict):
 
         # 6. Session Finished -> Send Automatic Session Profit Scorecard!
         await asyncio.sleep(2)
-        scorecard_text = format_scorecard_message(channel_cfg, wins_count, losses_count, rounds_count)
-        await bot.send_message(chat_id=channel_cfg["channel_id"], text=scorecard_text, parse_mode="Markdown")
+        live_cfg = load_config()
+        live_ch = next(
+            (c for c in live_cfg.get("channels", []) if str(c.get("channel_id")) == channel_id),
+            channel_cfg
+        )
+        scorecard_text = format_scorecard_message(live_ch, wins_count, losses_count, rounds_count)
+        await bot.send_message(chat_id=live_ch["channel_id"], text=scorecard_text, parse_mode="Markdown")
         logger.info(f"[{channel_id}] Scorecard posted: {wins_count} Wins, {losses_count} Losses ({wins_count/rounds_count*100:.1f}%)")
 
         # 7. Send End Announcement Post (Sticker or Custom Message)
         await asyncio.sleep(2)
         live_cfg = load_config()
-        eff_live = get_effective_channel_settings(channel_cfg, live_cfg)
-        await send_custom_post(bot, channel_cfg["channel_id"], eff_live["post_post"])
+        live_ch = next(
+            (c for c in live_cfg.get("channels", []) if str(c.get("channel_id")) == channel_id),
+            channel_cfg
+        )
+        eff_live = get_effective_channel_settings(live_ch, live_cfg)
+        await send_custom_post(bot, live_ch["channel_id"], eff_live["post_post"])
         logger.info(f"[{channel_id}] Full {rounds_count}-round session completed successfully!")
 
     except Exception as e:

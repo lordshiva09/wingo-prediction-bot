@@ -255,28 +255,51 @@ export function formatPostLink(chatId, username, messageId) {
   return `${cid}/${messageId}`;
 }
 
-export function countSavedConfigMatches(config, oldStr) {
+export function countSavedConfigMatches(config, oldStr, targetChannelIds = null) {
   if (!oldStr) return 0;
-  let cnt = 0;
   const hasStr = (p) =>
     p && ((typeof p.text === 'string' && p.text.includes(oldStr)) || (typeof p.caption === 'string' && p.caption.includes(oldStr)));
 
-  if (hasStr(config.pre_post)) cnt++;
-  if (hasStr(config.post_post)) cnt++;
-  for (const ap of config.auto_posts || []) {
-    if (hasStr(ap)) cnt++;
+  const scope = targetChannelIds && targetChannelIds.length
+    ? new Set(targetChannelIds.map((c) => String(c).trim().toLowerCase()))
+    : null;
+
+  let cnt = 0;
+  if (!scope) {
+    if (hasStr(config.pre_post)) cnt++;
+    if (hasStr(config.post_post)) cnt++;
+    for (const ap of config.auto_posts || []) {
+      if (hasStr(ap)) cnt++;
+    }
+    for (const ch of config.channels || []) {
+      if (hasStr(ch.pre_post)) cnt++;
+      if (hasStr(ch.post_post)) cnt++;
+    }
+    return cnt;
   }
+
   for (const ch of config.channels || []) {
-    if (hasStr(ch.pre_post)) cnt++;
-    if (hasStr(ch.post_post)) cnt++;
+    const cid = String(ch.channel_id || '').trim().toLowerCase();
+    if (!scope.has(cid)) continue;
+    const effPre = ch.pre_post || config.pre_post;
+    const effEnd = ch.post_post || config.post_post;
+    if (hasStr(effPre)) cnt++;
+    if (hasStr(effEnd)) cnt++;
+  }
+  for (const ap of config.auto_posts || []) {
+    const apCh = (ap.channels || []).map((c) => String(c).trim().toLowerCase()).filter(Boolean);
+    if (apCh.length && apCh.every((c) => scope.has(c)) && hasStr(ap)) {
+      cnt++;
+    }
   }
   return cnt;
 }
 
-export function replaceInSavedConfigPosts(config, oldStr, newStr) {
+export function replaceInSavedConfigPosts(config, oldStr, newStr, targetChannelIds = null) {
   if (!oldStr) return 0;
   let updatedCount = 0;
 
+  const cloneObj = (obj) => (obj && typeof obj === 'object' ? JSON.parse(JSON.stringify(obj)) : null);
   const replaceObj = (obj) => {
     if (!obj || typeof obj !== 'object') return false;
     let changed = false;
@@ -289,14 +312,54 @@ export function replaceInSavedConfigPosts(config, oldStr, newStr) {
     return changed;
   };
 
-  if (replaceObj(config.pre_post)) updatedCount++;
-  if (replaceObj(config.post_post)) updatedCount++;
-  for (const ap of config.auto_posts || []) {
-    if (replaceObj(ap)) updatedCount++;
+  const scope = targetChannelIds && targetChannelIds.length
+    ? new Set(targetChannelIds.map((c) => String(c).trim().toLowerCase()))
+    : null;
+
+  if (!scope) {
+    if (replaceObj(config.pre_post)) updatedCount++;
+    if (replaceObj(config.post_post)) updatedCount++;
+    for (const ap of config.auto_posts || []) {
+      if (replaceObj(ap)) updatedCount++;
+    }
+    for (const ch of config.channels || []) {
+      if (replaceObj(ch.pre_post)) updatedCount++;
+      if (replaceObj(ch.post_post)) updatedCount++;
+    }
+    return updatedCount;
   }
+
+  // Channel-scoped replacement: never mutate global posts or other channels' configs!
   for (const ch of config.channels || []) {
-    if (replaceObj(ch.pre_post)) updatedCount++;
-    if (replaceObj(ch.post_post)) updatedCount++;
+    const cid = String(ch.channel_id || '').trim().toLowerCase();
+    if (!scope.has(cid)) continue;
+
+    if (ch.pre_post) {
+      if (replaceObj(ch.pre_post)) updatedCount++;
+    } else if (config.pre_post) {
+      const cloned = cloneObj(config.pre_post);
+      if (replaceObj(cloned)) {
+        ch.pre_post = cloned;
+        updatedCount++;
+      }
+    }
+
+    if (ch.post_post) {
+      if (replaceObj(ch.post_post)) updatedCount++;
+    } else if (config.post_post) {
+      const cloned = cloneObj(config.post_post);
+      if (replaceObj(cloned)) {
+        ch.post_post = cloned;
+        updatedCount++;
+      }
+    }
+  }
+
+  for (const ap of config.auto_posts || []) {
+    const apCh = (ap.channels || []).map((c) => String(c).trim().toLowerCase()).filter(Boolean);
+    if (apCh.length && apCh.every((c) => scope.has(c))) {
+      if (replaceObj(ap)) updatedCount++;
+    }
   }
   return updatedCount;
 }

@@ -18,7 +18,14 @@ from telegram.ext import (
     filters
 )
 from config import load_config
-from session_manager import broadcast_pre_session, broadcast_session, broadcast_autopost
+from session_manager import (
+    broadcast_pre_session,
+    broadcast_session,
+    broadcast_autopost,
+    get_effective_channel_settings,
+    run_channel_session,
+    send_custom_post,
+)
 from admin_panel import (
     start_command,
     myid_command,
@@ -65,15 +72,34 @@ IST = zoneinfo.ZoneInfo("Asia/Kolkata")
 # --- DAILY SCHEDULER CALLBACKS ---
 
 async def daily_prepost_callback(context):
-    logger.info("Executing scheduled PRE-SESSION post broadcast...")
+    job_data = getattr(context.job, "data", None) or {}
+    target_cid = job_data.get("channel_id")
     config = load_config()
-    await broadcast_pre_session(context.bot, config)
+    if not target_cid:
+        logger.info("Executing scheduled PRE-SESSION post broadcast...")
+        await broadcast_pre_session(context.bot, config)
+        return
+    ch = next((c for c in config.get("channels", []) if str(c.get("channel_id")).strip().lower() == str(target_cid).strip().lower()), None)
+    if not ch or not ch.get("is_active", True):
+        return
+    eff = get_effective_channel_settings(ch, config)
+    logger.info(f"Executing scheduled PRE-SESSION post for {ch['channel_id']}...")
+    await send_custom_post(context.bot, ch["channel_id"], eff["pre_post"])
 
 
 async def daily_session_callback(context):
-    logger.info("Executing scheduled 6-ROUND PREDICTION SESSION broadcast...")
+    job_data = getattr(context.job, "data", None) or {}
+    target_cid = job_data.get("channel_id")
     config = load_config()
-    await broadcast_session(context.bot, config)
+    if not target_cid:
+        logger.info("Executing scheduled 6-ROUND PREDICTION SESSION broadcast...")
+        await broadcast_session(context.bot, config)
+        return
+    ch = next((c for c in config.get("channels", []) if str(c.get("channel_id")).strip().lower() == str(target_cid).strip().lower()), None)
+    if not ch or not ch.get("is_active", True):
+        return
+    logger.info(f"Executing scheduled PREDICTION SESSION for {ch['channel_id']}...")
+    await run_channel_session(context.bot, ch, config)
 
 
 async def daily_autopost_callback(context):
@@ -90,7 +116,7 @@ async def daily_autopost_callback(context):
 
 
 def schedule_all_daily_jobs(job_queue, config: dict):
-    """Schedules pre-posts, sessions, and custom auto-posts for all configured IST times."""
+    """Schedules per-channel pre-posts, sessions, and custom auto-posts for all configured IST times."""
     if not job_queue:
         return
 
@@ -102,34 +128,41 @@ def schedule_all_daily_jobs(job_queue, config: dict):
     for j in existing:
         j.schedule_removal()
 
-    session_cfg = config.get("session_settings", {})
-    times_list = session_cfg.get("session_times", ["11:00", "23:00"])
-    offset_mins = int(session_cfg.get("pre_post_minutes_before", 30))
+    for idx, ch in enumerate(config.get("channels", [])):
+        cid = ch.get("channel_id")
+        if not cid:
+            continue
+        eff = get_effective_channel_settings(ch, config)
+        times_list = eff.get("session_times", [])
+        offset_mins = int(eff.get("pre_post_minutes_before", 30))
 
-    logger.info(f"Scheduling daily sessions for times: {times_list} (pre-post {offset_mins}m before)")
+        for t_str in times_list:
+            try:
+                parts = str(t_str).strip().split(":")
+                h, m = int(parts[0]), int(parts[1])
+                sess_time = datetime.time(hour=h, minute=m, tzinfo=IST)
 
-    for t_str in times_list:
-        try:
-            parts = t_str.strip().split(":")
-            h, m = int(parts[0]), int(parts[1])
-            sess_time = datetime.time(hour=h, minute=m, tzinfo=IST)
+                ref_dt = datetime.datetime(2000, 1, 1, h, m) - datetime.timedelta(minutes=offset_mins)
+                pre_time = datetime.time(hour=ref_dt.hour, minute=ref_dt.minute, tzinfo=IST)
 
-            ref_dt = datetime.datetime(2000, 1, 1, h, m) - datetime.timedelta(minutes=offset_mins)
-            pre_time = datetime.time(hour=ref_dt.hour, minute=ref_dt.minute, tzinfo=IST)
-
-            job_queue.run_daily(
-                daily_prepost_callback,
-                time=pre_time,
-                name=f"daily_prepost_{h:02d}_{m:02d}"
-            )
-            job_queue.run_daily(
-                daily_session_callback,
-                time=sess_time,
-                name=f"daily_session_{h:02d}_{m:02d}"
-            )
-            logger.info(f"Scheduled Daily Session at {sess_time.strftime('%I:%M %p')} IST (Pre-post at {pre_time.strftime('%I:%M %p')} IST)")
-        except Exception as e:
-            logger.error(f"Error scheduling time {t_str}: {e}")
+                job_queue.run_daily(
+                    daily_prepost_callback,
+                    time=pre_time,
+                    data={"channel_id": cid},
+                    name=f"daily_prepost_ch{idx}_{h:02d}_{m:02d}"
+                )
+                job_queue.run_daily(
+                    daily_session_callback,
+                    time=sess_time,
+                    data={"channel_id": cid},
+                    name=f"daily_session_ch{idx}_{h:02d}_{m:02d}"
+                )
+                logger.info(
+                    f"[{cid}] Scheduled Daily Session at {sess_time.strftime('%I:%M %p')} IST "
+                    f"(Pre-post at {pre_time.strftime('%I:%M %p')} IST)"
+                )
+            except Exception as e:
+                logger.error(f"[{cid}] Error scheduling time {t_str}: {e}")
 
     # Schedule configured Auto-Posts
     for ap in config.get("auto_posts", []):

@@ -20,6 +20,7 @@ from post_editor import (
     replace_with_entities,
     fetch_post_snapshot,
     apply_post_edit,
+    count_saved_config_matches,
     replace_in_saved_config_posts,
     record_tracked_post,
     discover_and_replace_link_across_channels
@@ -30,6 +31,8 @@ IST = zoneinfo.ZoneInfo("Asia/Kolkata")
 
 # Admin waiting state tracking
 _admin_waiting_state = {}
+_admin_waiting_context = {}
+_pending_target = {}
 _temp_sticker_cache = {}
 _temp_post_cache = {}
 _autopost_draft = {}
@@ -50,6 +53,30 @@ def find_channel(channels: list, channel_id: str):
         if str(ch.get("channel_id")).strip().lower() == target:
             return ch
     return None
+
+
+def find_channel_idx(config: dict, channel_id: str) -> int:
+    target = str(channel_id or "").strip().lower()
+    for i, ch in enumerate(config.get("channels", [])):
+        if str(ch.get("channel_id", "")).strip().lower() == target:
+            return i
+    return -1
+
+
+def _get_waiting_channel(config: dict, user_id: int):
+    ctx = _admin_waiting_context.get(user_id) or {}
+    cid = ctx.get("channel_id")
+    idx = find_channel_idx(config, cid)
+    ch = config.get("channels", [])[idx] if 0 <= idx < len(config.get("channels", [])) else None
+    return ch, idx, cid
+
+
+def _clear_user_states(user_id: int):
+    _admin_waiting_state.pop(user_id, None)
+    _admin_waiting_context.pop(user_id, None)
+    _pending_target.pop(user_id, None)
+    _autopost_draft.pop(user_id, None)
+    _editpost_sessions.pop(user_id, None)
 
 def extract_message_data(message) -> dict:
     """Extracts text, photo, video, animation, document, or sticker data from a message object."""
@@ -177,20 +204,21 @@ def _build_start_panel(config: dict):
     )
     welcome_text = (
         "🤖 **WINGO 30 SEC Prediction Master Admin Panel**\n\n"
-        "⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM\n"
-        "📢 **Pre-Post:** 30 minute pehle (10:30 AM & 10:30 PM)\n"
+        "⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM *(Global Default)*\n"
+        "📢 **Pre-Post:** 30 minute pehle *(Per-Channel customize karein `/channels` me)*\n"
         "🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n"
         f"🔢 **Round Number Mode:** {mode_label}\n"
         "🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n"
         "📌 **Quick Admin Actions:**\n"
+        "• `/channels` - **Har channel ko alag-alag customize karein**\n"
         "• `/autopost` - Custom Auto-Posts schedule & manage karein\n"
-        "• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n"
+        "• `/replacelink` ya `/editpost` - Link replace karein (Channel select ke saath)\n"
         "• `/editposts` - Multiple channel posts ko ek saath edit karein\n"
         "• `/randomround` - Random 3-digit round (+1 × 6 rounds) ON/OFF karein\n"
-        "• `/setprepost` - 30 min pehle wala post set karein\n"
-        "• `/setpostpost` - Session end hone ke baad wala post set karein\n"
+        "• `/setprepost` - Pre-Post set karein (Channel choice ke saath)\n"
+        "• `/setpostpost` - End-Post set karein (Channel choice ke saath)\n"
         "• `/status` - Bot live status aur upcoming schedule dekhein\n"
-        "• `/settimes` - Session ke timing change karein (e.g. /settimes 11:00 16:00 23:00)\n"
+        "• `/settimes` - Session timings badlein (Global ya Per-Channel)\n"
         "• `/preview` - Saved posts aur stickers ka preview dekhein\n"
         "• `/startsession` - Abhi 6-round session start karein\n"
         "• `/help` - Sabhi commands ki list\n"
@@ -239,6 +267,111 @@ async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"👤 Aapka Telegram User ID: `{user_id}`", parse_mode="Markdown")
 
 
+def _describe_autopost_targets(ap: dict, config: dict) -> str:
+    ids = ap.get("channels") or []
+    if not ids:
+        return "🌐 All Active Channels"
+    names = []
+    channels = config.get("channels", [])
+    for cid in ids:
+        ch = find_channel(channels, cid)
+        names.append((ch.get("name") or cid) if ch else str(cid))
+    return ", ".join(names)
+
+
+async def _finalize_autopost_create(
+    target_msg,
+    job_queue,
+    config: dict,
+    user_id: int,
+    draft: dict,
+    target_channels: list
+):
+    ap_id = _next_autopost_id(config)
+    clean_targets = [str(c).strip() for c in (target_channels or []) if str(c).strip()]
+    item = {
+        "id": ap_id,
+        "name": f"Auto-Post #{ap_id}",
+        **draft["post_data"],
+        "times": draft.get("times") or [],
+        "channels": clean_targets,
+        "is_active": True
+    }
+    config.setdefault("auto_posts", []).append(item)
+    save_config(config)
+    _reschedule_jobs(job_queue, config)
+    _admin_waiting_state.pop(user_id, None)
+    _autopost_draft.pop(user_id, None)
+    _admin_waiting_context.pop(user_id, None)
+    _pending_target.pop(user_id, None)
+
+    t_lbl = ", ".join(item["times"]) if item["times"] else "Manual Only"
+    tgt_lbl = _describe_autopost_targets(item, config)
+    await target_msg.reply_text(
+        f"✅ Auto-Post <b>#{ap_id}</b> save ho gaya!\n"
+        f"• <b>Target:</b> {html.escape(tgt_lbl)}\n"
+        f"• <b>Schedule (IST):</b> <code>{html.escape(t_lbl)}</code> 🚀",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"⚙️ Manage #{ap_id}", callback_data=f"ap_manage_{ap_id}")]])
+    )
+
+
+async def _render_target_channel_picker(
+    target,
+    prompt_html: str,
+    prefix: str,
+    config: dict,
+    edit: bool = False,
+    include_global: bool = True,
+    global_label: str = "🌐 Sabhi Channels (Global)"
+):
+    keyboard = []
+    for i, ch in enumerate(config.get("channels", [])):
+        title = (ch.get("name") or ch.get("channel_id") or f"Channel {i + 1}")[:28]
+        keyboard.append([InlineKeyboardButton(f"📢 {title}", callback_data=f"{prefix}_c_{i}")])
+    if include_global:
+        keyboard.append([InlineKeyboardButton(global_label, callback_data=f"{prefix}_all")])
+    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="t_cancel")])
+    markup = InlineKeyboardMarkup(keyboard)
+    if edit:
+        await target.edit_message_text(prompt_html, parse_mode="HTML", reply_markup=markup)
+    else:
+        await target.reply_text(prompt_html, parse_mode="HTML", reply_markup=markup)
+
+
+async def _send_channel_preview(bot, chat_id: int, ch: dict, config: dict):
+    eff = get_effective_channel_settings(ch, config)
+    t_str = ", ".join(eff["session_times"]) if eff["session_times"] else "Manual Only"
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"👀 <b>Channel Preview: {html.escape(ch.get('name') or str(ch.get('channel_id')))}</b>\n"
+            f"• Game: <code>{html.escape(ch.get('game_title', 'WINGO 30 SEC'))}</code> | Rounds: <code>{eff['rounds_count']}</code> | Win Rate: <code>{eff['win_rate']*100:.0f}%</code>\n"
+            f"• Times (IST): <code>{html.escape(t_str)}</code>"
+        ),
+        parse_mode="HTML"
+    )
+    await bot.send_message(chat_id=chat_id, text=f"🔍 <b>1. Pre-Session Post ({'Custom' if eff['has_custom_pre_post'] else 'Global'}):</b>", parse_mode="HTML")
+    await send_custom_post(bot, chat_id, eff["pre_post"])
+
+    await bot.send_message(chat_id=chat_id, text=f"🔍 <b>2. End-Session Post ({'Custom' if eff['has_custom_post_post'] else 'Global'}):</b>", parse_mode="HTML")
+    await send_custom_post(bot, chat_id, eff["post_post"])
+
+    await bot.send_message(chat_id=chat_id, text=f"🔍 <b>3. WIN Sticker ({'Custom' if eff['has_custom_win_sticker'] else 'Global'}):</b>", parse_mode="HTML")
+    if eff["stickers"].get("win_sticker_id"):
+        try:
+            await bot.send_sticker(chat_id=chat_id, sticker=eff["stickers"]["win_sticker_id"])
+        except Exception:
+            await bot.send_message(chat_id=chat_id, text="⚠️ Win sticker ID invalid hai.")
+
+    await bot.send_message(chat_id=chat_id, text=f"🔍 <b>4. LOSS Sticker ({'Custom' if eff['has_custom_loss_sticker'] else 'Global'}):</b>", parse_mode="HTML")
+    if eff["stickers"].get("loss_sticker_id"):
+        try:
+            await bot.send_sticker(chat_id=chat_id, sticker=eff["stickers"]["loss_sticker_id"])
+        except Exception:
+            await bot.send_message(chat_id=chat_id, text="⚠️ Loss sticker ID invalid hai.")
+
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     config = load_config()
@@ -250,28 +383,24 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     random_global = _get_global_random_round_mode(config)
     lines = [
-        "🤖 **WINGO Prediction Bot Live Status**\n",
-        f"🕒 **Bot Server Time (IST):** `{now_ist.strftime('%d-%b-%Y %I:%M:%S %p')}`",
-        "🟢 **Status:** ONLINE & ACTIVE",
-        f"🎲 **Round Mode:** {'`Random 3-Digit ON` (100–994, 6 rounds +1)' if random_global else '`Manual (/setround)`'}\n"
+        "🤖 <b>WINGO Prediction Bot Live Status</b>\n",
+        f"🕒 <b>Bot Server Time (IST):</b> <code>{html.escape(now_ist.strftime('%d-%b-%Y %I:%M:%S %p'))}</code>",
+        "🟢 <b>Status:</b> ONLINE &amp; ACTIVE",
+        f"🎲 <b>Global Round Mode:</b> {'<code>Random 3-Digit ON</code> (100–994, 6 rounds +1)' if random_global else '<code>Manual (/setround)</code>'}\n"
     ]
 
     channels = config.get("channels", [])
     active_ch = [c for c in channels if c.get("is_active", True)]
-    lines.append(f"📢 **Active Channels ({len(active_ch)}):**")
+    lines.append(f"📢 <b>Active Channels ({len(active_ch)}):</b>")
     for c in active_ch:
-        lines.append(f"• `{c.get('name')}` (`{c.get('channel_id')}`) | Round: `{c.get('current_round')}`")
+        eff = get_effective_channel_settings(c, config)
+        t_str = ", ".join(eff["session_times"]) if eff["session_times"] else "Manual"
+        lines.append(
+            f"• <b>{html.escape(c.get('name') or 'Channel')}</b> (<code>{html.escape(str(c.get('channel_id')))}</code>)\n"
+            f"  Game: <code>{html.escape(c.get('game_title', 'WINGO 30 SEC'))}</code> | Round: <code>{c.get('current_round')}</code> | Win: <code>{eff['win_rate']*100:.0f}%</code> | Times: <code>{html.escape(t_str)}</code>"
+        )
 
-    lines.append("\n⏰ **Daily Scheduled Sessions:**")
-    session_times = config.get("session_settings", {}).get("session_times", ["11:00", "23:00"])
-    for t in session_times:
-        try:
-            h, m = map(int, t.split(":"))
-            lines.append(f"• 🎯 Session: `{datetime.time(h, m).strftime('%I:%M %p')}` (Pre-post: 30 min pehle)")
-        except Exception:
-            lines.append(f"• 🎯 Session: `{t}`")
-
-    lines.append("\n⏳ **Next Scheduled Triggers:**")
+    lines.append("\n⏳ <b>Next Scheduled Triggers:</b>")
     if jobs:
         valid_jobs = []
         for j in jobs:
@@ -281,9 +410,9 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except AttributeError:
                 pass
         valid_jobs.sort(key=lambda x: x.next_t)
-        for j in valid_jobs[:6]:
+        for j in valid_jobs[:8]:
             next_run_str = j.next_t.astimezone(IST).strftime("%d-%b %I:%M %p")
-            lines.append(f"• `{j.name}`: **{next_run_str}**")
+            lines.append(f"• <code>{html.escape(j.name)}</code>: <b>{html.escape(next_run_str)}</b>")
         if not valid_jobs:
             lines.append("• Scheduler starting...")
     else:
@@ -292,15 +421,18 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stickers = config.get("stickers", {})
     win_stk = "✅ Custom Set" if stickers.get("win_sticker_id") else "⚠️ Default"
     loss_stk = "✅ Custom Set" if stickers.get("loss_sticker_id") else "⚠️ Default"
-    lines.append(f"\n🎨 **Stickers:** WIN: {win_stk} | LOSS: {loss_stk}")
+    lines.append(f"\n🎨 <b>Global Default Stickers:</b> WIN: {win_stk} | LOSS: {loss_stk}")
 
     keyboard = [
         [
             InlineKeyboardButton("🚀 Start Session Now", callback_data="btn_start_session"),
+            InlineKeyboardButton("📋 Channels Settings", callback_data="btn_list_channels")
+        ],
+        [
             InlineKeyboardButton("🔄 Refresh Status", callback_data="btn_status")
         ]
     ]
-    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def set_times_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -309,12 +441,49 @@ async def set_times_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user_id, config):
         return
 
-    args = context.args
+    args = context.args or []
     if not args:
         await update.message.reply_text(
-            "⚠️ Format: `/settimes <HH:MM> <HH:MM> ...`\n\n"
-            "Example: `/settimes 11:00 16:00 23:00`\n"
-            "*(24-hour format me dalein: 11:00 = 11 AM, 16:00 = 4 PM, 23:00 = 11 PM)*",
+            "⚠️ Format:\n"
+            "• `/settimes 11:00 16:00 23:00` (Channel choose karne ka option milega)\n"
+            "• `/settimes <channel_id> 11:00 23:00` (Sirf us channel ke liye)\n"
+            "• `/settimes <channel_id> global` (Global timing par reset)",
+            parse_mode="Markdown"
+        )
+        return
+
+    target_ch = find_channel(config.get("channels", []), args[0])
+    if target_ch:
+        if len(args) < 2:
+            _admin_waiting_state[user_id] = "waiting_ch_times"
+            _admin_waiting_context[user_id] = {"channel_id": target_ch["channel_id"]}
+            await update.message.reply_text(
+                f"⏰ <b>{html.escape(target_ch.get('name') or '')}</b> ke liye daily IST timings bhejein (e.g. <code>11:00 16:00 23:00</code>), <code>off</code>, ya <code>global</code>:",
+                parse_mode="HTML"
+            )
+            return
+        sub = args[1].lower()
+        if sub in ("global", "reset", "auto"):
+            target_ch.pop("session_times", None)
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await update.message.reply_text(f"🌐 Channel `{target_ch.get('name')}` ab Global timings use karega.", parse_mode="Markdown")
+            return
+        if sub in ("off", "manual", "none"):
+            target_ch["session_times"] = []
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await update.message.reply_text(f"🔕 Channel `{target_ch.get('name')}` ka auto-schedule OFF (Manual Only) kar diya gaya.", parse_mode="Markdown")
+            return
+        new_times, err = parse_times_tokens(args[1:])
+        if err:
+            await update.message.reply_text(err, parse_mode="Markdown")
+            return
+        target_ch["session_times"] = new_times
+        save_config(config)
+        _reschedule_jobs(context.job_queue, config)
+        await update.message.reply_text(
+            f"✅ Sirf **{target_ch.get('name')}** ke Session Timings update ho gaye: `{', '.join(new_times)}` (IST)",
             parse_mode="Markdown"
         )
         return
@@ -324,16 +493,24 @@ async def set_times_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err, parse_mode="Markdown")
         return
 
+    if len(config.get("channels", [])) >= 2:
+        _pending_target[user_id] = {"type": "times", "times": new_times}
+        await _render_target_channel_picker(
+            update.message,
+            f"⏰ <b>Session Timings:</b> <code>{html.escape(', '.join(new_times))}</code> (IST)\n\n<b>Yeh timing kis channel par lagani hai?</b>",
+            "t_tm",
+            config
+        )
+        return
+
     config.setdefault("session_settings", {})["session_times"] = new_times
     save_config(config)
-
     _reschedule_jobs(context.job_queue, config)
 
     formatted_times = ", ".join(new_times)
     await update.message.reply_text(
         f"✅ **Daily Session Timings update ho gayi hain!**\n\n"
         f"⏰ **New Times:** `{formatted_times}` (IST)\n"
-        f"📢 Har session se **30 minutes pehle** automatically announcement post channel me jayega.\n\n"
         f"Check karne ke liye `/status` command dalein.",
         parse_mode="Markdown"
     )
@@ -347,26 +524,23 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     help_text = (
         "📖 **Admin Commands Guide**\n\n"
-        "1️⃣ **Auto-Posts & Link Replacement:**\n"
-        "• `/autopost` - Custom Auto-Posts add, schedule (IST), edit, ya send karein\n"
-        "• `/replacelink` ya `/editpost` - 1st link jis-jis post me ho sabko 2nd link se badlein\n"
-        "• `/editposts [t.me links...]` - Specific multiple posts ko ek saath edit karein\n\n"
-        "2️⃣ **Custom Posts & Stickers:**\n"
-        "• `/setprepost` - 30 minute pehle bhejne wala post set karein (Photo/Text/Forward)\n"
-        "• `/setpostpost` - Session khatam hone ke baad wala post set karein\n"
-        "• `/setwinsticker` - Win sticker set karein (reply karke ya send karke)\n"
-        "• `/setlosssticker` - Loss sticker set karein (reply karke ya send karke)\n"
-        "• `/preview` - Check karein ki kaisa post aur sticker save hai\n\n"
-        "3️⃣ **Session Controls:**\n"
-        "• `/startsession [channel_id]` - 6 rounds ka session abhi start karein\n"
-        "• `/sendprepost [channel_id]` - Pre-session post turant test bhejein\n"
-        "• `/sendpostpost [channel_id]` - End-session post turant test bhejein\n\n"
-        "4️⃣ **Channel & Round Management:**\n"
-        "• `/channels` - Configured channels list\n"
-        "• `/addchannel <channel_id> <starting_round> [name]` - Naya channel jodein\n"
-        "• `/delchannel <channel_id>` - Channel remove karein\n"
-        "• `/randomround [on|off]` - Har session me random 3-digit start (100–994, 6 rounds +1) ON/OFF karein\n"
-        "• `/setround <channel_id> <number>` - Round number reset/update karein\n"
+        "1️⃣ **Per-Channel Customization:**\n"
+        "• `/channels` - Har channel ko **alag-alag** customize karein (Pre-Post, End-Post, Stickers, Times, Round, Win Rate, Game Title, Link Replace)\n"
+        "• `/setprepost [channel_id]` - Pre-session post set karein\n"
+        "• `/setpostpost [channel_id]` - End-session post set karein\n"
+        "• `/setwinsticker [channel_id]` / `/setlosssticker [channel_id]`\n"
+        "• `/settimes [channel_id] <HH:MM...>` - Daily timing badlein\n\n"
+        "2️⃣ **Auto-Posts & Link Replacement:**\n"
+        "• `/autopost` - Custom Auto-Posts add, target channel select & schedule karein\n"
+        "• `/replacelink` ya `/editpost` - Link replace karein (channel select ke saath)\n"
+        "• `/editposts [t.me links...]` - Specific multiple posts ek saath edit karein\n\n"
+        "3️⃣ **Session & Round Controls:**\n"
+        "• `/startsession [channel_id]` - 6 rounds ka session start karein\n"
+        "• `/sendprepost [channel_id]` / `/sendpostpost [channel_id]` - Test post bhejein\n"
+        "• `/preview [channel_id]` - Saved posts & stickers dekhein\n"
+        "• `/addchannel <id> [round] [name]` / `/delchannel <id>`\n"
+        "• `/randomround [channel_id] on|off|auto` | `/setround <channel_id> <num>`\n"
+        "• `/setwinrate <channel_id> <pct>` | `/setgametitle <channel_id> <title>`\n"
         "• `/pause <channel_id>` / `/resume <channel_id>`\n"
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
@@ -379,33 +553,48 @@ async def preview_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user_id, config):
         return
 
-    await msg.reply_text("🔍 **1. Pre-Session Post (30 Min Pehle Jayega):**", parse_mode="Markdown")
+    args = context.args or []
+    if args:
+        idx = find_channel_idx(config, args[0])
+        if idx < 0:
+            await msg.reply_text(f"❌ Channel `{args[0]}` nahi mila.", parse_mode="Markdown")
+            return
+        await _send_channel_preview(context.bot, msg.chat_id, config["channels"][idx], config)
+        return
+
+    if len(config.get("channels", [])) >= 2:
+        await _render_target_channel_picker(
+            msg,
+            "👀 <b>Kis channel ka Preview dekhna chahte hain?</b>",
+            "t_prev",
+            config,
+            global_label="🌐 Global Default Settings"
+        )
+        return
+
+    await msg.reply_text("🔍 **1. Global Pre-Session Post (30 Min Pehle):**", parse_mode="Markdown")
     await send_custom_post(context.bot, msg.chat_id, config.get("pre_post"))
 
-    await msg.reply_text("🔍 **2. Post-Session Post (Session Khatam Hone Ke Baad Jayega):**", parse_mode="Markdown")
+    await msg.reply_text("🔍 **2. Global Post-Session Post (Session Ke Baad):**", parse_mode="Markdown")
     await send_custom_post(context.bot, msg.chat_id, config.get("post_post"))
 
     stickers = config.get("stickers", {})
     win_stk = stickers.get("win_sticker_id")
     loss_stk = stickers.get("loss_sticker_id")
 
-    await msg.reply_text("🔍 **3. WIN Sticker (80% Chance):**", parse_mode="Markdown")
+    await msg.reply_text("🔍 **3. Global WIN Sticker:**", parse_mode="Markdown")
     if win_stk:
         try:
             await context.bot.send_sticker(chat_id=msg.chat_id, sticker=win_stk)
         except Exception:
             await msg.reply_text("⚠️ Win sticker ID invalid hai.")
-    else:
-        await msg.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
 
-    await msg.reply_text("🔍 **4. LOSS Sticker (20% Chance):**", parse_mode="Markdown")
+    await msg.reply_text("🔍 **4. Global LOSS Sticker:**", parse_mode="Markdown")
     if loss_stk:
         try:
             await context.bot.send_sticker(chat_id=msg.chat_id, sticker=loss_stk)
         except Exception:
             await msg.reply_text("⚠️ Loss sticker ID invalid hai.")
-    else:
-        await msg.reply_text("*(Default text fallback set hai, abhi sticker save nahi kiya)*")
 
 
 async def set_prepost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -414,21 +603,48 @@ async def set_prepost_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not is_admin(user_id, config):
         return
 
-    # Check if admin replied to a message
+    args = context.args or []
+    target_ch = find_channel(config.get("channels", []), args[0]) if args else None
+    sub_flag = args[1].lower() if (target_ch and len(args) >= 2) else ""
     reply = update.message.reply_to_message
+
+    if target_ch:
+        if sub_flag in ("global", "reset"):
+            target_ch.pop("pre_post", None)
+            save_config(config)
+            await update.message.reply_text(f"🌐 Channel `{target_ch.get('name')}` ka Pre-Post ab Global par reset ho gaya.", parse_mode="Markdown")
+            return
+        if reply:
+            target_ch["pre_post"] = extract_message_data(reply)
+            save_config(config)
+            await update.message.reply_text(f"✅ Sirf **{target_ch.get('name')}** ka PRE-SESSION POST update ho gaya!", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_ch_prepost"
+        _admin_waiting_context[user_id] = {"channel_id": target_ch["channel_id"]}
+        await update.message.reply_text(
+            f"📩 <b>{html.escape(target_ch.get('name') or '')}</b> ke liye naya <b>Pre-Session Post</b> bhejein.\n<i>(Sirf isi channel par change hoga. Cancel: /cancel)</i>",
+            parse_mode="HTML"
+        )
+        return
+
     if reply:
         data = extract_message_data(reply)
+        if len(config.get("channels", [])) >= 2:
+            _temp_post_cache[user_id] = data
+            await _render_target_channel_picker(update.message, "📌 <b>Yeh Pre-Session Post kis channel par lagana hai?</b>", "t_pre", config)
+            return
         config["pre_post"] = data
         save_config(config)
-        await update.message.reply_text("✅ Replied message ko **PRE-SESSION POST** set kar diya gaya hai! (10:30 AM & 10:30 PM par jayega)", parse_mode="Markdown")
+        await update.message.reply_text("✅ Replied message ko **PRE-SESSION POST** set kar diya gaya hai!", parse_mode="Markdown")
+        return
+
+    if len(config.get("channels", [])) >= 2:
+        await _render_target_channel_picker(update.message, "📩 <b>Pre-Session Post kis channel ke liye set karna hai?</b>", "cmd_pre", config)
         return
 
     _admin_waiting_state[user_id] = "waiting_for_prepost"
     await update.message.reply_text(
-        "📩 **Pre-Session Post Setup Mode ON:**\n\n"
-        "Ab aap jo bhi message (Text, Photo with caption, ya Forwarded message) yahan bhejenge, "
-        "wo prediction shuru hone ke **30 minutes pehle** automatically channel me jayega.\n\n"
-        "*(Cancel karne ke liye /cancel likhein)*",
+        "📩 **Pre-Session Post Setup Mode ON:**\nAb message (Text, Photo, Sticker ya Forward) yahan bhejein.\n*(Cancel: /cancel)*",
         parse_mode="Markdown"
     )
 
@@ -439,19 +655,48 @@ async def set_postpost_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if not is_admin(user_id, config):
         return
 
+    args = context.args or []
+    target_ch = find_channel(config.get("channels", []), args[0]) if args else None
+    sub_flag = args[1].lower() if (target_ch and len(args) >= 2) else ""
     reply = update.message.reply_to_message
+
+    if target_ch:
+        if sub_flag in ("global", "reset"):
+            target_ch.pop("post_post", None)
+            save_config(config)
+            await update.message.reply_text(f"🌐 Channel `{target_ch.get('name')}` ka End-Post ab Global par reset ho gaya.", parse_mode="Markdown")
+            return
+        if reply:
+            target_ch["post_post"] = extract_message_data(reply)
+            save_config(config)
+            await update.message.reply_text(f"✅ Sirf **{target_ch.get('name')}** ka END-SESSION POST update ho gaya!", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_ch_postpost"
+        _admin_waiting_context[user_id] = {"channel_id": target_ch["channel_id"]}
+        await update.message.reply_text(
+            f"📩 <b>{html.escape(target_ch.get('name') or '')}</b> ke liye naya <b>End-Session Post</b> bhejein.\n<i>(Sirf isi channel par change hoga. Cancel: /cancel)</i>",
+            parse_mode="HTML"
+        )
+        return
+
     if reply:
         data = extract_message_data(reply)
+        if len(config.get("channels", [])) >= 2:
+            _temp_post_cache[user_id] = data
+            await _render_target_channel_picker(update.message, "📌 <b>Yeh End-Session Post kis channel par lagana hai?</b>", "t_end", config)
+            return
         config["post_post"] = data
         save_config(config)
-        await update.message.reply_text("✅ Replied message ko **POST-SESSION POST** set kar diya gaya hai! (Session ke baad jayega)", parse_mode="Markdown")
+        await update.message.reply_text("✅ Replied message ko **POST-SESSION POST** set kar diya gaya hai!", parse_mode="Markdown")
+        return
+
+    if len(config.get("channels", [])) >= 2:
+        await _render_target_channel_picker(update.message, "📩 <b>End-Session Post kis channel ke liye set karna hai?</b>", "cmd_end", config)
         return
 
     _admin_waiting_state[user_id] = "waiting_for_postpost"
     await update.message.reply_text(
-        "📩 **Post-Session Post Setup Mode ON:**\n\n"
-        "Ab aap jo bhi message bhejenge, wo 6 rounds poore hone ke baad automatically channel me send hoga.\n\n"
-        "*(Cancel karne ke liye /cancel likhein)*",
+        "📩 **Post-Session Post Setup Mode ON:**\nAb message (Text, Photo, Sticker ya Forward) yahan bhejein.\n*(Cancel: /cancel)*",
         parse_mode="Markdown"
     )
 
@@ -462,15 +707,50 @@ async def set_winsticker_command(update: Update, context: ContextTypes.DEFAULT_T
     if not is_admin(user_id, config):
         return
 
+    args = context.args or []
+    target_ch = find_channel(config.get("channels", []), args[0]) if args else None
+    sub_flag = args[1].lower() if (target_ch and len(args) >= 2) else ""
     reply = update.message.reply_to_message
+
+    if target_ch:
+        if sub_flag in ("global", "reset"):
+            stk = target_ch.get("stickers")
+            if isinstance(stk, dict):
+                stk.pop("win_sticker_id", None)
+                if not stk.get("win_sticker_id") and not stk.get("loss_sticker_id"):
+                    target_ch.pop("stickers", None)
+                save_config(config)
+            await update.message.reply_text(f"🌐 Channel `{target_ch.get('name')}` ka WIN Sticker ab Global par reset ho gaya.", parse_mode="Markdown")
+            return
+        if reply and reply.sticker:
+            target_ch.setdefault("stickers", {})["win_sticker_id"] = reply.sticker.file_id
+            save_config(config)
+            await update.message.reply_text(f"✅ Sirf **{target_ch.get('name')}** ka WIN Sticker save ho gaya!", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_ch_winsticker"
+        _admin_waiting_context[user_id] = {"channel_id": target_ch["channel_id"]}
+        await update.message.reply_text(
+            f"🎨 <b>{html.escape(target_ch.get('name') or '')}</b> ke liye apna <b>WIN Sticker</b> bhejein.\n<i>(Sirf isi channel me change hoga. Cancel: /cancel)</i>",
+            parse_mode="HTML"
+        )
+        return
+
     if reply and reply.sticker:
+        if len(config.get("channels", [])) >= 2:
+            _temp_sticker_cache[user_id] = reply.sticker.file_id
+            await _render_target_channel_picker(update.message, "💚 <b>Yeh WIN Sticker kis channel par lagana hai?</b>", "t_stkw", config)
+            return
         config["stickers"]["win_sticker_id"] = reply.sticker.file_id
         save_config(config)
-        await update.message.reply_text("✅ WIN Sticker successfully save ho gaya! (80% Win rate)", parse_mode="Markdown")
+        await update.message.reply_text("✅ WIN Sticker successfully save ho gaya!", parse_mode="Markdown")
+        return
+
+    if len(config.get("channels", [])) >= 2:
+        await _render_target_channel_picker(update.message, "💚 <b>WIN Sticker kis channel ke liye set karna hai?</b>", "cmd_stkw", config)
         return
 
     _admin_waiting_state[user_id] = "waiting_for_winsticker"
-    await update.message.reply_text("🎯 Kripya apna **WIN Sticker** yahan bhejein jise aap channel me bhejna chahte hain.\n*(Cancel ke liye /cancel)*")
+    await update.message.reply_text("🎯 Kripya apna **WIN Sticker** yahan bhejein.\n*(Cancel ke liye /cancel)*")
 
 
 async def set_losssticker_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -479,26 +759,59 @@ async def set_losssticker_command(update: Update, context: ContextTypes.DEFAULT_
     if not is_admin(user_id, config):
         return
 
+    args = context.args or []
+    target_ch = find_channel(config.get("channels", []), args[0]) if args else None
+    sub_flag = args[1].lower() if (target_ch and len(args) >= 2) else ""
     reply = update.message.reply_to_message
+
+    if target_ch:
+        if sub_flag in ("global", "reset"):
+            stk = target_ch.get("stickers")
+            if isinstance(stk, dict):
+                stk.pop("loss_sticker_id", None)
+                if not stk.get("win_sticker_id") and not stk.get("loss_sticker_id"):
+                    target_ch.pop("stickers", None)
+                save_config(config)
+            await update.message.reply_text(f"🌐 Channel `{target_ch.get('name')}` ka LOSS Sticker ab Global par reset ho gaya.", parse_mode="Markdown")
+            return
+        if reply and reply.sticker:
+            target_ch.setdefault("stickers", {})["loss_sticker_id"] = reply.sticker.file_id
+            save_config(config)
+            await update.message.reply_text(f"✅ Sirf **{target_ch.get('name')}** ka LOSS Sticker save ho gaya!", parse_mode="Markdown")
+            return
+        _admin_waiting_state[user_id] = "waiting_ch_losssticker"
+        _admin_waiting_context[user_id] = {"channel_id": target_ch["channel_id"]}
+        await update.message.reply_text(
+            f"🎨 <b>{html.escape(target_ch.get('name') or '')}</b> ke liye apna <b>LOSS Sticker</b> bhejein.\n<i>(Sirf isi channel me change hoga. Cancel: /cancel)</i>",
+            parse_mode="HTML"
+        )
+        return
+
     if reply and reply.sticker:
+        if len(config.get("channels", [])) >= 2:
+            _temp_sticker_cache[user_id] = reply.sticker.file_id
+            await _render_target_channel_picker(update.message, "❤️ <b>Yeh LOSS Sticker kis channel par lagana hai?</b>", "t_stkl", config)
+            return
         config["stickers"]["loss_sticker_id"] = reply.sticker.file_id
         save_config(config)
-        await update.message.reply_text("✅ LOSS Sticker successfully save ho gaya! (20% Loss rate)", parse_mode="Markdown")
+        await update.message.reply_text("✅ LOSS Sticker successfully save ho gaya!", parse_mode="Markdown")
+        return
+
+    if len(config.get("channels", [])) >= 2:
+        await _render_target_channel_picker(update.message, "❤️ <b>LOSS Sticker kis channel ke liye set karna hai?</b>", "cmd_stkl", config)
         return
 
     _admin_waiting_state[user_id] = "waiting_for_losssticker"
-    await update.message.reply_text("❌ Kripya apna **LOSS Sticker** yahan bhejein jise aap channel me bhejna chahte hain.\n*(Cancel ke liye /cancel)*")
+    await update.message.reply_text("❌ Kripya apna **LOSS Sticker** yahan bhejein.\n*(Cancel ke liye /cancel)*")
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     had_state = any(
         user_id in store
-        for store in (_admin_waiting_state, _autopost_draft, _editpost_sessions)
+        for store in (_admin_waiting_state, _admin_waiting_context, _pending_target, _autopost_draft, _editpost_sessions)
     )
-    _admin_waiting_state.pop(user_id, None)
-    _autopost_draft.pop(user_id, None)
-    _editpost_sessions.pop(user_id, None)
+    _clear_user_states(user_id)
 
     active_job = _active_replace_tasks.get(user_id)
     if active_job and not active_job["task"].done():
@@ -533,10 +846,12 @@ async def render_autopost_list(target, config: dict, edit: bool = False):
             ap_id = ap.get("id")
             status = "🟢 ACTIVE" if ap.get("is_active", True) else "🔴 PAUSED"
             times = ", ".join(ap.get("times") or []) or "Manual Only"
+            tgt = html.escape(_describe_autopost_targets(ap, config))
             preview = html.escape(_post_preview_label(ap))
             lines.append(
                 f"<b>#{ap_id}. {html.escape(ap.get('name', f'Auto-Post #{ap_id}'))}</b> ({status})\n"
                 f"• <b>Type:</b> <code>{html.escape(ap.get('type', 'text'))}</code> | <b>IST:</b> <code>{html.escape(times)}</code>\n"
+                f"• <b>Channels:</b> {tgt}\n"
                 f"• <b>Preview:</b> {preview}\n"
             )
             keyboard.append([
@@ -565,6 +880,7 @@ async def render_autopost_menu(query, ap_id: int, config: dict):
 
     status = "🟢 ACTIVE" if ap.get("is_active", True) else "🔴 PAUSED"
     times = ", ".join(ap.get("times") or []) or "Manual Only"
+    tgt = html.escape(_describe_autopost_targets(ap, config))
     preview = html.escape(_post_preview_label(ap, max_len=140))
     toggle_label = "⏸️ Pause" if ap.get("is_active", True) else "▶️ Resume"
 
@@ -573,6 +889,7 @@ async def render_autopost_menu(query, ap_id: int, config: dict):
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Status:</b> {status}\n"
         f"• <b>Type:</b> <code>{html.escape(ap.get('type', 'text'))}</code>\n"
+        f"• <b>Target Channels:</b> {tgt}\n"
         f"• <b>Daily Times (IST):</b> <code>{html.escape(times)}</code>\n"
         f"• <b>Content:</b> {preview}\n"
     )
@@ -582,18 +899,47 @@ async def render_autopost_menu(query, ap_id: int, config: dict):
             InlineKeyboardButton(toggle_label, callback_data=f"ap_toggle_{ap_id}")
         ],
         [
+            InlineKeyboardButton("📢 Target Channels", callback_data=f"ap_channels_{ap_id}"),
+            InlineKeyboardButton("⏰ Change Times", callback_data=f"ap_edit_time_{ap_id}")
+        ],
+        [
             InlineKeyboardButton("✏️ Edit Content", callback_data=f"ap_edit_content_{ap_id}"),
             InlineKeyboardButton("🔗 Replace Link", callback_data=f"ap_edit_link_{ap_id}")
         ],
         [
-            InlineKeyboardButton("⏰ Change Times", callback_data=f"ap_edit_time_{ap_id}"),
-            InlineKeyboardButton("🗑️ Delete", callback_data=f"ap_del_{ap_id}")
-        ],
-        [
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"ap_del_{ap_id}"),
             InlineKeyboardButton("🔙 Back to Auto-Posts", callback_data="ap_list")
         ]
     ]
     await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_autopost_channel_picker(query, ap_id: int, config: dict):
+    ap = _find_autopost(config, ap_id)
+    if not ap:
+        await query.edit_message_text("❌ Auto-Post nahi mila.")
+        return
+
+    channels = config.get("channels", [])
+    selected = {str(c).strip().lower() for c in (ap.get("channels") or []) if str(c).strip()}
+    is_all = len(selected) == 0
+
+    lines = [
+        f"📢 <b>Auto-Post #{ap_id} Target Channels</b>\n",
+        f"<b>Current Target:</b> {html.escape(_describe_autopost_targets(ap, config))}\n",
+        "<i>Kisi bhi channel par tap karke use ON/OFF karein, ya Sabhi Active Channels select karein:</i>"
+    ]
+    keyboard = [
+        [InlineKeyboardButton(f"{'✅' if is_all else '⬜'} 🌐 All Active Channels", callback_data=f"ap_ch_all_{ap_id}")]
+    ]
+    for idx, ch in enumerate(channels):
+        cid = str(ch.get("channel_id", "")).strip().lower()
+        icon = "🌐" if is_all else ("✅" if cid in selected else "⬜")
+        title = (ch.get("name") or ch.get("channel_id") or "Channel")[:26]
+        keyboard.append([InlineKeyboardButton(f"{icon} {title}", callback_data=f"ap_ch_tgl_{ap_id}_{idx}")])
+    keyboard.append([InlineKeyboardButton(f"🔙 Back to Auto-Post #{ap_id}", callback_data=f"ap_manage_{ap_id}")])
+
+    await query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def autopost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -622,22 +968,18 @@ async def autopost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if reply:
             post_data = extract_message_data(reply)
             if times_list:
-                ap_id = _next_autopost_id(config)
-                item = {
-                    "id": ap_id,
-                    "name": f"Auto-Post #{ap_id}",
-                    **post_data,
-                    "times": times_list,
-                    "channels": [],
-                    "is_active": True
-                }
-                config.setdefault("auto_posts", []).append(item)
-                save_config(config)
-                _reschedule_jobs(context.job_queue, config)
-                await msg.reply_text(
-                    f"✅ Auto-Post **#{ap_id}** save & schedule ho gaya (`{', '.join(times_list)}` IST)!",
-                    parse_mode="Markdown"
-                )
+                draft = {"mode": "create", "post_data": post_data, "times": times_list}
+                if len(config.get("channels", [])) >= 2:
+                    _autopost_draft[user_id] = draft
+                    await _render_target_channel_picker(
+                        msg,
+                        f"📆 <b>Yeh Auto-Post kis channel me bhejna hai?</b>\n⏰ <b>IST:</b> <code>{html.escape(', '.join(times_list))}</code>",
+                        "t_apnew",
+                        config,
+                        global_label="🌐 Sabhi Active Channels"
+                    )
+                    return
+                await _finalize_autopost_create(msg, context.job_queue, config, user_id, draft, [])
             else:
                 _autopost_draft[user_id] = {"mode": "create", "post_data": post_data}
                 _admin_waiting_state[user_id] = "waiting_for_autopost_times"
@@ -973,36 +1315,36 @@ async def channel_post_tracker(update: Update, context: ContextTypes.DEFAULT_TYP
             record_tracked_post(f"@{post.chat.username}", post.message_id, urls=urls)
 
 
-def _count_saved_config_matches(config: dict, old_str: str) -> int:
-    if not old_str:
-        return 0
-    cnt = 0
-    for key in ("pre_post", "post_post"):
-        p = config.get(key) or {}
-        if old_str in (p.get("text") or "") or old_str in (p.get("caption") or ""):
-            cnt += 1
-    for ap in config.get("auto_posts", []):
-        if old_str in (ap.get("text") or "") or old_str in (ap.get("caption") or ""):
-            cnt += 1
-    for ch in config.get("channels", []):
-        for key in ("pre_post", "post_post"):
-            p = ch.get(key) or {}
-            if old_str in (p.get("text") or "") or old_str in (p.get("caption") or ""):
-                cnt += 1
-    return cnt
+def _count_saved_config_matches(config: dict, old_str: str, target_channel_ids=None) -> int:
+    return count_saved_config_matches(config, old_str, target_channel_ids=target_channel_ids)
 
 
-async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_link: str, new_link: str):
+async def _run_global_link_replace(
+    msg,
+    bot,
+    user_id: int,
+    config: dict,
+    old_link: str,
+    new_link: str,
+    target_channel_ids=None
+):
     existing = _active_replace_tasks.get(user_id)
     if existing and not existing["task"].done():
         await msg.reply_text("⏳ Ek full-channel scan already chal raha hai. Rokne ke liye /cancel bhejein.")
         return
 
+    scope_ids = [str(c).strip() for c in (target_channel_ids or []) if str(c).strip()] or None
+    scope_label = "Sabhi Channels"
+    if scope_ids and len(scope_ids) == 1:
+        ch = find_channel(config.get("channels", []), scope_ids[0])
+        scope_label = f"{ch.get('name')} ({ch.get('channel_id')})" if ch else scope_ids[0]
+
     status_msg = await msg.reply_text(
-        f"🔎 <b>Poora channel scan start ho raha hai...</b>\n"
+        f"🔎 <b>Channel scan start ho raha hai...</b>\n"
+        f"• <b>Scope:</b> {html.escape(scope_label)}\n"
         f"• <b>1st (Existing):</b> <code>{html.escape(old_link)}</code>\n"
         f"• <b>2nd (New):</b> <code>{html.escape(new_link)}</code>\n\n"
-        f"<i>(Har channel ki #1 se latest post tak check hoga. Rokne ke liye /cancel)</i>",
+        f"<i>(Channel ki #1 se latest post tak check hoga. Rokne ke liye /cancel)</i>",
         parse_mode="HTML"
     )
 
@@ -1029,7 +1371,8 @@ async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_lin
                 old_link,
                 new_link,
                 progress_cb=_progress_cb,
-                cancel_check=cancel_event.is_set
+                cancel_check=cancel_event.is_set,
+                target_channel_ids=scope_ids
             )
             _editpost_sessions[user_id] = {
                 "links": [],
@@ -1037,6 +1380,7 @@ async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_lin
                 "unique_urls": [],
                 "last_old": old_link,
                 "last_new": new_link,
+                "target_channel_ids": scope_ids,
             }
 
             title = "🛑 <b>Link Replacement Cancelled</b>" if res.get("cancelled") else "📊 <b>Full-Channel Link Replacement Complete</b>"
@@ -1065,10 +1409,11 @@ async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_lin
                     "<i>(Check karein ki 1st link exact match ho; agar private/custom post ho toh <code>https://t.me/...</code> link bhej kar edit kar sakte hain.)</i>"
                 )
 
-            saved_matches = _count_saved_config_matches(config, old_link)
+            saved_matches = _count_saved_config_matches(config, old_link, target_channel_ids=scope_ids)
             keyboard = []
             if saved_matches > 0:
-                lines.append(f"\n📌 Bot ke <b>{saved_matches}</b> saved post(s) (Pre-Post / Auto-Post) me bhi yeh 1st link mila hai.")
+                scope_note = " (sirf is channel ke saved posts me)" if scope_ids else " (Pre-Post / Auto-Post)"
+                lines.append(f"\n📌 Bot ke <b>{saved_matches}</b> saved post(s){scope_note} me bhi yeh 1st link mila hai.")
                 keyboard.append([InlineKeyboardButton(f"🔄 Saved Posts ({saved_matches}) me bhi update karein", callback_data="ep_sync_saved")])
             keyboard.append([InlineKeyboardButton("✅ Done / Close", callback_data="ep_cancel")])
 
@@ -1094,6 +1439,35 @@ async def _run_global_link_replace(msg, bot, user_id: int, config: dict, old_lin
     task = asyncio.create_task(_job())
     _active_replace_tasks[user_id] = {"task": task, "cancel_event": cancel_event}
     return task
+
+
+async def _initiate_global_replace_with_scope_prompt(
+    msg,
+    bot,
+    user_id: int,
+    config: dict,
+    old_link: str,
+    new_link: str,
+    target_channel_ids=None
+):
+    if target_channel_ids:
+        await _run_global_link_replace(msg, bot, user_id, config, old_link, new_link, target_channel_ids=target_channel_ids)
+        return
+    if len(config.get("channels", [])) >= 2:
+        _pending_target[user_id] = {"type": "replace", "old_link": old_link, "new_link": new_link}
+        await _render_target_channel_picker(
+            msg,
+            (
+                f"🔗 <b>Kis channel me link replace karna hai?</b>\n"
+                f"• <b>1st (Old):</b> <code>{html.escape(old_link)}</code>\n"
+                f"• <b>2nd (New):</b> <code>{html.escape(new_link)}</code>"
+            ),
+            "t_repl",
+            config,
+            global_label="🌐 Sabhi Channels Me Replace Karein"
+        )
+        return
+    await _run_global_link_replace(msg, bot, user_id, config, old_link, new_link, target_channel_ids=None)
 
 
 def _prompt_first_link_text() -> str:
@@ -1144,26 +1518,43 @@ async def editpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if raw_after_cmd:
-        old_s, new_s = _split_replace_pair(raw_after_cmd)
+        args_tok = raw_after_cmd.split()
+        scoped_ids = None
+        effective_raw = raw_after_cmd
+        if args_tok:
+            matched_ch = find_channel(config.get("channels", []), args_tok[0])
+            if matched_ch:
+                scoped_ids = [matched_ch["channel_id"]]
+                effective_raw = raw_after_cmd[len(args_tok[0]):].strip()
+
+        if not effective_raw and scoped_ids:
+            _editpost_sessions[user_id] = {"target_channel_ids": scoped_ids}
+            _admin_waiting_context[user_id] = {"channel_id": scoped_ids[0]}
+            _admin_waiting_state[user_id] = "waiting_ch_replacelink"
+            await msg.reply_text(_prompt_first_link_text(), parse_mode="HTML")
+            return
+
+        old_s, new_s = _split_replace_pair(effective_raw)
         if old_s is not None:
-            await _run_global_link_replace(msg, context.bot, user_id, config, old_s, new_s)
+            await _initiate_global_replace_with_scope_prompt(msg, context.bot, user_id, config, old_s, new_s, target_channel_ids=scoped_ids)
             return
-        parts = [p.strip() for p in raw_after_cmd.splitlines() if p.strip()]
+        parts = [p.strip() for p in effective_raw.splitlines() if p.strip()]
         if len(parts) < 2:
-            parts = [p.strip() for p in raw_after_cmd.split() if p.strip()]
+            parts = [p.strip() for p in effective_raw.split() if p.strip()]
         if len(parts) == 2:
-            await _run_global_link_replace(msg, context.bot, user_id, config, parts[0], parts[1])
+            await _initiate_global_replace_with_scope_prompt(msg, context.bot, user_id, config, parts[0], parts[1], target_channel_ids=scoped_ids)
             return
-        _editpost_sessions[user_id] = {"old_link": raw_after_cmd}
+        _editpost_sessions[user_id] = {"old_link": effective_raw, "target_channel_ids": scoped_ids}
         _admin_waiting_state[user_id] = "waiting_for_global_new_link"
         await msg.reply_text(
-            f"✅ <b>1st Link (Existing):</b>\n<code>{html.escape(raw_after_cmd)}</code>\n\n"
-            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo iski jagah sabhi posts me lagana hai):",
+            f"✅ <b>1st Link (Existing):</b>\n<code>{html.escape(effective_raw)}</code>\n\n"
+            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo iski jagah lagana hai):",
             parse_mode="HTML"
         )
         return
 
     _editpost_sessions.pop(user_id, None)
+    _admin_waiting_context.pop(user_id, None)
     _admin_waiting_state[user_id] = "waiting_for_editpost_input"
     await msg.reply_text(_prompt_first_link_text(), parse_mode="HTML")
 
@@ -1256,25 +1647,26 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
     elif state == "waiting_for_autopost_media":
         post_data = extract_message_data(msg)
         draft = _autopost_draft.get(user_id) or {"mode": "create"}
+        draft["post_data"] = post_data
+        _autopost_draft[user_id] = draft
         preset_times = draft.get("times") or []
         if preset_times:
-            ap_id = _next_autopost_id(config)
-            config.setdefault("auto_posts", []).append({
-                "id": ap_id,
-                "name": f"Auto-Post #{ap_id}",
-                **post_data,
-                "times": preset_times,
-                "channels": [],
-                "is_active": True
-            })
-            save_config(config)
-            _reschedule_jobs(context.job_queue, config)
-            _admin_waiting_state.pop(user_id, None)
-            _autopost_draft.pop(user_id, None)
-            await msg.reply_text(f"✅ Auto-Post **#{ap_id}** save & schedule ho gaya (`{', '.join(preset_times)}` IST)!", parse_mode="Markdown")
+            if "channels" in draft:
+                await _finalize_autopost_create(msg, context.job_queue, config, user_id, draft, draft.get("channels") or [])
+            elif len(config.get("channels", [])) >= 2:
+                _admin_waiting_state.pop(user_id, None)
+                _pending_target[user_id] = {"type": "autopost_create"}
+                await _render_target_channel_picker(
+                    msg,
+                    "📢 <b>Ye Auto-Post kis channel me schedule karna hai?</b>",
+                    "t_ap",
+                    config,
+                    include_global=True,
+                    global_label="🌐 Sabhi Active Channels (Global)"
+                )
+            else:
+                await _finalize_autopost_create(msg, context.job_queue, config, user_id, draft, [])
         else:
-            draft["post_data"] = post_data
-            _autopost_draft[user_id] = draft
             _admin_waiting_state[user_id] = "waiting_for_autopost_times"
             await msg.reply_text(
                 "⏰ Ab is Auto-Post ka **daily IST time** bhejein (24-hour format):\n"
@@ -1298,38 +1690,41 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
             ap_id = draft.get("ap_id")
             ap = _find_autopost(config, ap_id)
             if not ap:
-                _admin_waiting_state.pop(user_id, None)
+                _clear_user_states(user_id)
                 _autopost_draft.pop(user_id, None)
                 await msg.reply_text("❌ Auto-Post nahi mila.")
                 return
             ap["times"] = times_list
             save_config(config)
             _reschedule_jobs(context.job_queue, config)
-            _admin_waiting_state.pop(user_id, None)
+            _clear_user_states(user_id)
             _autopost_draft.pop(user_id, None)
             t_lbl = ", ".join(times_list) if times_list else "Manual Only"
             await msg.reply_text(f"✅ Auto-Post `#{ap_id}` ka time update ho gaya: `{t_lbl}` IST", parse_mode="Markdown")
         else:
             post_data = draft.get("post_data")
             if not post_data:
-                _admin_waiting_state.pop(user_id, None)
+                _clear_user_states(user_id)
+                _autopost_draft.pop(user_id, None)
                 await msg.reply_text("⚠️ Draft expire ho gaya. Dubara `/autopost add` karein.", parse_mode="Markdown")
                 return
-            ap_id = _next_autopost_id(config)
-            config.setdefault("auto_posts", []).append({
-                "id": ap_id,
-                "name": f"Auto-Post #{ap_id}",
-                **post_data,
-                "times": times_list,
-                "channels": [],
-                "is_active": True
-            })
-            save_config(config)
-            _reschedule_jobs(context.job_queue, config)
-            _admin_waiting_state.pop(user_id, None)
-            _autopost_draft.pop(user_id, None)
-            t_lbl = ", ".join(times_list) if times_list else "Manual Only"
-            await msg.reply_text(f"✅ Auto-Post **#{ap_id}** save ho gaya! Schedule: `{t_lbl}` IST 🚀", parse_mode="Markdown")
+            draft["times"] = times_list
+            _autopost_draft[user_id] = draft
+            if "channels" in draft:
+                await _finalize_autopost_create(msg, context.job_queue, config, user_id, draft, draft.get("channels") or [])
+            elif len(config.get("channels", [])) >= 2:
+                _admin_waiting_state.pop(user_id, None)
+                _pending_target[user_id] = {"type": "autopost_create"}
+                await _render_target_channel_picker(
+                    msg,
+                    "📢 <b>Ye Auto-Post kis channel me schedule karna hai?</b>",
+                    "t_ap",
+                    config,
+                    include_global=True,
+                    global_label="🌐 Sabhi Active Channels (Global)"
+                )
+            else:
+                await _finalize_autopost_create(msg, context.job_queue, config, user_id, draft, [])
 
     elif state == "waiting_for_autopost_edit_content":
         draft = _autopost_draft.get(user_id) or {}
@@ -1385,33 +1780,42 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
             await _load_edit_session_and_render(msg, context.bot, user_id, post_refs, append=False)
             return
 
+        sess = _editpost_sessions.get(user_id) or {}
+        scoped_ids = sess.get("target_channel_ids")
+
         old_s, new_s = _split_replace_pair(raw)
         if old_s is not None:
             _admin_waiting_state.pop(user_id, None)
-            await _run_global_link_replace(msg, context.bot, user_id, config, old_s, new_s)
+            await _initiate_global_replace_with_scope_prompt(
+                msg, context.bot, user_id, config, old_s, new_s, target_channel_ids=scoped_ids
+            )
             return
 
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         if len(lines) == 2:
             _admin_waiting_state.pop(user_id, None)
-            await _run_global_link_replace(msg, context.bot, user_id, config, lines[0], lines[1])
+            await _initiate_global_replace_with_scope_prompt(
+                msg, context.bot, user_id, config, lines[0], lines[1], target_channel_ids=scoped_ids
+            )
             return
 
         tokens = [t.strip() for t in raw.split() if t.strip()]
         if len(tokens) == 2:
             _admin_waiting_state.pop(user_id, None)
-            await _run_global_link_replace(msg, context.bot, user_id, config, tokens[0], tokens[1])
+            await _initiate_global_replace_with_scope_prompt(
+                msg, context.bot, user_id, config, tokens[0], tokens[1], target_channel_ids=scoped_ids
+            )
             return
 
         if not raw:
             await msg.reply_text("⚠️ Valid 1st link bhejein (/cancel to abort).")
             return
 
-        _editpost_sessions[user_id] = {"old_link": raw}
+        _editpost_sessions[user_id] = {"old_link": raw, "target_channel_ids": scoped_ids}
         _admin_waiting_state[user_id] = "waiting_for_global_new_link"
         await msg.reply_text(
             f"✅ <b>1st Link (Existing):</b>\n<code>{html.escape(raw)}</code>\n\n"
-            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo 1st link ki jagah sabhi posts me lagana hai):",
+            "🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo 1st link ki jagah lagana hai):",
             parse_mode="HTML"
         )
 
@@ -1423,7 +1827,9 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
             await msg.reply_text("⚠️ Valid 2nd link bhejein (/cancel to abort).")
             return
         _admin_waiting_state.pop(user_id, None)
-        await _run_global_link_replace(msg, context.bot, user_id, config, old_link, new_link)
+        await _initiate_global_replace_with_scope_prompt(
+            msg, context.bot, user_id, config, old_link, new_link, target_channel_ids=sess.get("target_channel_ids")
+        )
 
     elif state == "waiting_for_editpost_links":
         links = _extract_post_refs_from_message(msg)
@@ -1506,76 +1912,342 @@ async def admin_message_collector(update: Update, context: ContextTypes.DEFAULT_
         else:
             await msg.reply_text(f"❌ Edit failed on `{l['label']}`: {note}\nDubara bhejein ya `skip` likhein.", parse_mode="Markdown")
 
+    # --- PER-CHANNEL ISOLATED INPUT STATES ---
+    elif state.startswith("waiting_ch_"):
+        ch, ch_idx, cid = _get_waiting_channel(config, user_id)
+        if not ch:
+            _clear_user_states(user_id)
+            await msg.reply_text("❌ Target channel nahi mila. `/channels` se dubara select karein.", parse_mode="Markdown")
+            return
+        ch_name = html.escape(ch.get("name") or str(cid))
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"⚙️ Back to {ch.get('name', 'Channel')[:20]}", callback_data=f"manage_ch_{ch_idx}")]])
+
+        if state == "waiting_ch_prepost":
+            ch["pre_post"] = extract_message_data(msg)
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"✅ <b>Custom Pre-Post Save Ho Gaya!</b>\n• <b>Channel:</b> {ch_name}\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_postpost":
+            ch["post_post"] = extract_message_data(msg)
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"✅ <b>Custom End-Post Save Ho Gaya!</b>\n• <b>Channel:</b> {ch_name}\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_winsticker":
+            if not msg.sticker:
+                await msg.reply_text("⚠️ Kripya valid Telegram sticker bhejein (/cancel to abort).")
+                return
+            ch.setdefault("stickers", {})["win_sticker_id"] = msg.sticker.file_id
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"✅ <b>Custom WIN Sticker Save Ho Gaya!</b> 💚\n• <b>Channel:</b> {ch_name}\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_losssticker":
+            if not msg.sticker:
+                await msg.reply_text("⚠️ Kripya valid Telegram sticker bhejein (/cancel to abort).")
+                return
+            ch.setdefault("stickers", {})["loss_sticker_id"] = msg.sticker.file_id
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"✅ <b>Custom LOSS Sticker Save Ho Gaya!</b> ❤️\n• <b>Channel:</b> {ch_name}\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_round":
+            raw = (msg.text or "").strip()
+            try:
+                round_num = int(raw)
+                if round_num < 0:
+                    raise ValueError()
+            except ValueError:
+                await msg.reply_text("⚠️ Valid non-negative integer round number bhejein (e.g. `655`). (/cancel)", parse_mode="Markdown")
+                return
+            ch["current_round"] = round_num
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"🎯 <b>{ch_name}</b> ka Current Round update ho gaya: <code>{round_num}</code>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_gametitle":
+            new_title = (msg.text or "").strip()
+            if not new_title:
+                await msg.reply_text("⚠️ Game title khali nahi ho sakta. (/cancel)")
+                return
+            ch["game_title"] = new_title
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"🎮 <b>{ch_name}</b> ka Game Title update ho gaya: <code>{html.escape(new_title)}</code>",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_name":
+            new_name = (msg.text or "").strip()
+            if not new_name:
+                await msg.reply_text("⚠️ Display name khali nahi ho sakta. (/cancel)")
+                return
+            ch["name"] = new_name
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"🏷️ Channel rename ho gaya: <b>{html.escape(new_name)}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"⚙️ Back to {new_name[:20]}", callback_data=f"manage_ch_{ch_idx}")]])
+            )
+        elif state == "waiting_ch_winrate":
+            raw = (msg.text or "").strip()
+            if raw.lower() in ("global", "default", "reset"):
+                ch.pop("win_rate", None)
+                save_config(config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"🌐 <b>{ch_name}</b> ka Win Rate ab Global Default par reset ho gaya.", parse_mode="HTML", reply_markup=back_kb)
+                return
+            try:
+                pct = float(raw.replace("%", "").strip())
+                if pct < 0 or pct > 100:
+                    raise ValueError()
+            except ValueError:
+                await msg.reply_text("⚠️ `0` se `100` ke beech percentage bhejein (e.g. `85`), ya `global` likhein. (/cancel)", parse_mode="Markdown")
+                return
+            ch["win_rate"] = round(pct / 100.0, 4)
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(f"🎲 <b>{ch_name}</b> ka Win Rate set ho gaya: <code>{pct:.0f}%</code>", parse_mode="HTML", reply_markup=back_kb)
+        elif state == "waiting_ch_times":
+            raw = (msg.text or "").strip()
+            low = raw.lower()
+            if low in ("global", "default", "reset"):
+                ch.pop("session_times", None)
+                save_config(config)
+                _reschedule_jobs(context.job_queue, config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"🌐 <b>{ch_name}</b> ab Global schedule times follow karega.", parse_mode="HTML", reply_markup=back_kb)
+                return
+            if low in ("off", "none", "manual"):
+                ch["session_times"] = []
+                save_config(config)
+                _reschedule_jobs(context.job_queue, config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"⏹️ <b>{ch_name}</b> ab sirf Manual Run mode par rahega (No auto schedule).", parse_mode="HTML", reply_markup=back_kb)
+                return
+            times_list, err = parse_times_tokens(raw.split())
+            if err:
+                await msg.reply_text(err, parse_mode="Markdown")
+                return
+            ch["session_times"] = times_list
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"⏰ <b>{ch_name}</b> ke Custom Times save ho gaye: <code>{html.escape(', '.join(times_list))}</code> IST",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_offset":
+            raw = (msg.text or "").strip()
+            if raw.lower() in ("global", "default", "reset"):
+                ch.pop("pre_post_minutes_before", None)
+                save_config(config)
+                _reschedule_jobs(context.job_queue, config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"🌐 <b>{ch_name}</b> ka Pre-Post Offset ab Global Default par reset ho gaya.", parse_mode="HTML", reply_markup=back_kb)
+                return
+            try:
+                mins = int(raw)
+                if mins < 0 or mins > 180:
+                    raise ValueError()
+            except ValueError:
+                await msg.reply_text("⚠️ `0` se `180` minutes ke beech number bhejein (e.g. `15` ya `30`), ya `global` likhein. (/cancel)", parse_mode="Markdown")
+                return
+            ch["pre_post_minutes_before"] = mins
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            _clear_user_states(user_id)
+            await msg.reply_text(
+                f"⏱️ <b>{ch_name}</b> me Pre-Post ab session se <code>{mins} min</code> pehle jayega.",
+                parse_mode="HTML",
+                reply_markup=back_kb
+            )
+        elif state == "waiting_ch_rounds":
+            raw = (msg.text or "").strip()
+            if raw.lower() in ("global", "default", "reset"):
+                ch.pop("rounds_per_session", None)
+                save_config(config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"🌐 <b>{ch_name}</b> ke Rounds per session Global Default par reset ho gaye.", parse_mode="HTML", reply_markup=back_kb)
+                return
+            try:
+                cnt = int(raw)
+                if cnt < 1 or cnt > 20:
+                    raise ValueError()
+            except ValueError:
+                await msg.reply_text("⚠️ `1` se `20` ke beech rounds count bhejein (e.g. `6`), ya `global` likhein. (/cancel)", parse_mode="Markdown")
+                return
+            ch["rounds_per_session"] = cnt
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(f"🔢 <b>{ch_name}</b> me har session ab <code>{cnt}</code> rounds ka hoga.", parse_mode="HTML", reply_markup=back_kb)
+        elif state == "waiting_ch_wait":
+            raw = (msg.text or "").strip()
+            if raw.lower() in ("global", "default", "reset"):
+                ch.pop("interval_seconds", None)
+                save_config(config)
+                _clear_user_states(user_id)
+                await msg.reply_text(f"🌐 <b>{ch_name}</b> ka sticker wait timer Global Default par reset ho gaya.", parse_mode="HTML", reply_markup=back_kb)
+                return
+            try:
+                secs = int(raw)
+                if secs < 5 or secs > 300:
+                    raise ValueError()
+            except ValueError:
+                await msg.reply_text("⚠️ `5` se `300` seconds ke beech number bhejein (e.g. `30`), ya `global` likhein. (/cancel)", parse_mode="Markdown")
+                return
+            ch["interval_seconds"] = secs
+            save_config(config)
+            _clear_user_states(user_id)
+            await msg.reply_text(f"⏳ <b>{ch_name}</b> me result sticker ab <code>{secs}s</code> baad aayega.", parse_mode="HTML", reply_markup=back_kb)
+
 
 # --- SESSION TRIGGER COMMANDS ---
 
 async def start_session_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    msg = update.effective_message
     config = load_config()
     if not is_admin(user_id, config):
         return
 
-    channels = [c for c in config.get("channels", []) if c.get("is_active", True)]
+    all_channels = config.get("channels", [])
+    channels = [c for c in all_channels if c.get("is_active", True)]
     if not channels:
-        await update.message.reply_text("⚠️ Koi active channel nahi mila. `/channels` check karein ya `/addchannel` karein.")
+        await msg.reply_text("⚠️ Koi active channel nahi mila. `/channels` check karein ya `/addchannel` karein.", parse_mode="Markdown")
         return
 
     if context.args:
         ch_id = context.args[0].strip()
-        matched = find_channel(channels, ch_id)
-        if matched:
-            target_list = [matched]
-        else:
-            await update.message.reply_text(f"❌ Channel `{ch_id}` list me nahi mila.")
+        matched = find_channel(all_channels, ch_id)
+        if not matched:
+            await msg.reply_text(f"❌ Channel `{ch_id}` list me nahi mila.", parse_mode="Markdown")
             return
+        if not matched.get("is_active", True):
+            await msg.reply_text(f"⏸️ Channel `{ch_id}` abhi paused hai. Pehle `/resume {ch_id}` karein.", parse_mode="Markdown")
+            return
+        target_list = [matched]
+    elif len(channels) >= 2:
+        await _render_target_channel_picker(
+            msg,
+            "🚀 <b>Kis channel me prediction session START karna hai?</b>",
+            "cmd_run",
+            config,
+            include_global=True,
+            global_label="🌐 Sabhi Active Channels Me Run Karein"
+        )
+        return
     else:
         target_list = channels
 
     for ch in target_list:
-        await update.message.reply_text(f"🚀 Channel `{ch['channel_id']}` ({ch.get('name', 'VIP')}) me 6-round session START ho raha hai...", parse_mode="Markdown")
+        eff = get_effective_channel_settings(ch, config)
+        await msg.reply_text(
+            f"🚀 Channel <b>{html.escape(ch.get('name', 'VIP'))}</b> (<code>{html.escape(str(ch['channel_id']))}</code>) me {eff['rounds_count']}-round session START ho raha hai...",
+            parse_mode="HTML"
+        )
         context.application.create_task(run_channel_session(context.bot, ch, config))
 
 
 async def send_prepost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    msg = update.effective_message
     config = load_config()
     if not is_admin(user_id, config):
         return
 
     channels = config.get("channels", [])
     if not channels:
-        await update.message.reply_text("⚠️ Koi channel configure nahi hai.")
+        await msg.reply_text("⚠️ Koi channel configure nahi hai.")
         return
 
-    target_ch = channels[0]
     if context.args:
-        ch = find_channel(channels, context.args[0])
-        if ch:
-            target_ch = ch
+        ch = find_channel(channels, context.args[0].strip())
+        if not ch:
+            await msg.reply_text(f"❌ Channel <code>{html.escape(context.args[0].strip())}</code> nahi mila.", parse_mode="HTML")
+            return
+        target_list = [ch]
+    elif len(channels) >= 2:
+        await _render_target_channel_picker(
+            msg,
+            "📢 <b>Kis channel me Pre-Session Post bhejna hai?</b>",
+            "cmd_pre",
+            config,
+            include_global=True,
+            global_label="🌐 Sabhi Active Channels Me Bhejein"
+        )
+        return
+    else:
+        target_list = [channels[0]]
 
-    await send_custom_post(context.bot, target_ch["channel_id"], config.get("pre_post"))
-    await update.message.reply_text(f"📢 Pre-session post `{target_ch['channel_id']}` me bhej diya gaya!", parse_mode="Markdown")
+    for target_ch in target_list:
+        eff = get_effective_channel_settings(target_ch, config)
+        await send_custom_post(context.bot, target_ch["channel_id"], eff["pre_post"])
+        src = "Custom" if eff["has_custom_pre_post"] else "Global"
+        await msg.reply_text(
+            f"📢 Pre-session post ({src}) <b>{html.escape(target_ch.get('name') or str(target_ch['channel_id']))}</b> me bhej diya gaya!",
+            parse_mode="HTML"
+        )
 
 
 async def send_postpost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    msg = update.effective_message
     config = load_config()
     if not is_admin(user_id, config):
         return
 
     channels = config.get("channels", [])
     if not channels:
-        await update.message.reply_text("⚠️ Koi channel configure nahi hai.")
+        await msg.reply_text("⚠️ Koi channel configure nahi hai.")
         return
 
-    target_ch = channels[0]
     if context.args:
-        ch = find_channel(channels, context.args[0])
-        if ch:
-            target_ch = ch
+        ch = find_channel(channels, context.args[0].strip())
+        if not ch:
+            await msg.reply_text(f"❌ Channel <code>{html.escape(context.args[0].strip())}</code> nahi mila.", parse_mode="HTML")
+            return
+        target_list = [ch]
+    elif len(channels) >= 2:
+        await _render_target_channel_picker(
+            msg,
+            "🏁 <b>Kis channel me End-Session Post bhejna hai?</b>",
+            "cmd_post",
+            config,
+            include_global=True,
+            global_label="🌐 Sabhi Active Channels Me Bhejein"
+        )
+        return
+    else:
+        target_list = [channels[0]]
 
-    await send_custom_post(context.bot, target_ch["channel_id"], config.get("post_post"))
-    await update.message.reply_text(f"🏁 End-session post `{target_ch['channel_id']}` me bhej diya gaya!", parse_mode="Markdown")
+    for target_ch in target_list:
+        eff = get_effective_channel_settings(target_ch, config)
+        await send_custom_post(context.bot, target_ch["channel_id"], eff["post_post"])
+        src = "Custom" if eff["has_custom_post_post"] else "Global"
+        await msg.reply_text(
+            f"🏁 End-session post ({src}) <b>{html.escape(target_ch.get('name') or str(target_ch['channel_id']))}</b> me bhej diya gaya!",
+            parse_mode="HTML"
+        )
 
 
 # --- CHANNEL MANAGEMENT ---
@@ -1588,35 +2260,50 @@ async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     channels = config.get("channels", [])
     if not channels:
-        await update.effective_message.reply_text("Koi channel configure nahi hai. `/addchannel` se naya channel jodein.")
+        text = "Koi channel configure nahi hai. <code>/addchannel</code> se naya channel jodein."
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, parse_mode="HTML")
+        else:
+            await update.effective_message.reply_text(text, parse_mode="HTML")
         return
 
-    lines = ["📋 **Configured Channels List:**\n"]
+    lines = ["📋 <b>Configured Channels List:</b>\n"]
     keyboard = []
 
     for i, ch in enumerate(channels):
         status = "🟢 ACTIVE" if ch.get("is_active", True) else "🔴 PAUSED"
-        wr = f"{float(ch.get('win_rate', 0.8))*100:.0f}%" if ch.get("win_rate") is not None else "80% (Global)"
         eff = get_effective_channel_settings(ch, config)
+        wr_src = "Custom" if ch.get("win_rate") is not None else "Global"
         rmode = "🎲 Random 3-Digit" if eff["random_round_mode"] else "🎯 Manual"
+        t_lbl = ", ".join(eff["session_times"]) if eff["session_times"] else "Manual Only"
+        t_src = "Custom" if eff["has_custom_times"] else "Global"
+        custom_tags = []
+        if eff["has_custom_pre_post"]:
+            custom_tags.append("Pre")
+        if eff["has_custom_post_post"]:
+            custom_tags.append("End")
+        if eff["has_custom_win_sticker"]:
+            custom_tags.append("WinStk")
+        if eff["has_custom_loss_sticker"]:
+            custom_tags.append("LossStk")
+        cust_str = ", ".join(custom_tags) if custom_tags else "All Global"
         lines.append(
-            f"**{i+1}. {ch.get('name', 'Channel')}**\n"
-            f"• ID: `{ch.get('channel_id')}` | Status: {status}\n"
-            f"• Game: `{ch.get('game_title', 'WINGO 30 SEC')}`\n"
-            f"• Current Round: `{ch.get('current_round', 559)}` ({rmode})\n"
-            f"• Win Rate: `{wr}`\n"
+            f"<b>{i+1}. {html.escape(ch.get('name', 'Channel'))}</b>\n"
+            f"• ID: <code>{html.escape(str(ch.get('channel_id')))}</code> | {status}\n"
+            f"• Game: <code>{html.escape(ch.get('game_title', 'WINGO 30 SEC'))}</code> | Round: <code>{ch.get('current_round', 559)}</code> ({rmode})\n"
+            f"• Win Rate: <code>{eff['win_rate']*100:.0f}% ({wr_src})</code> | Times: <code>{html.escape(t_lbl)} ({t_src})</code>\n"
+            f"• Custom Posts/Stickers: <code>{cust_str}</code>\n"
         )
-        # Add button to customize this specific channel
-        btn_text = f"⚙️ Customize: {ch.get('name', 'Channel')[:18]}"
+        btn_text = f"⚙️ Customize: {(ch.get('name') or 'Channel')[:20]}"
         keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"manage_ch_{i}")])
 
     keyboard.append([InlineKeyboardButton("➕ Add New Channel", callback_data="btn_help_addchannel")])
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     if update.callback_query:
-        await update.callback_query.edit_message_text("\n".join(lines), parse_mode="Markdown", reply_markup=reply_markup)
+        await update.callback_query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=reply_markup)
     else:
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=reply_markup)
+        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=reply_markup)
 
 
 async def add_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1848,35 +2535,41 @@ async def set_gametitle_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def render_channel_menu(query, ch_idx: int, config: dict):
     channels = config.get("channels", [])
-    if ch_idx >= len(channels):
+    if ch_idx < 0 or ch_idx >= len(channels):
         await query.edit_message_text("❌ Channel nahi mila.")
         return
     ch = channels[ch_idx]
     eff = get_effective_channel_settings(ch, config)
     status = "🟢 ACTIVE" if ch.get("is_active", True) else "🔴 PAUSED"
-    wr = f"{float(ch.get('win_rate', 0.8))*100:.0f}%" if ch.get("win_rate") is not None else "80% (Global Default)"
+    wr_src = "Custom" if ch.get("win_rate") is not None else "Global Default"
+    wr = f"{eff['win_rate']*100:.0f}% ({wr_src})"
     if ch.get("random_round_mode") is not None:
-        rnd_mode_str = "🎲 Random 3-Digit ON (Custom)" if ch["random_round_mode"] else "🎯 Manual /setround (Custom)"
+        rnd_mode_str = "🎲 Random 3-Digit ON (Custom)" if ch["random_round_mode"] else "🎯 Manual (Custom)"
     else:
-        rnd_mode_str = "🎲 Random 3-Digit ON (Global)" if eff["random_round_mode"] else "🎯 Manual /setround (Global)"
-    custom_pre = "✅ Custom Set" if ch.get("pre_post") else "🌐 Global Default"
-    custom_end = "✅ Custom Set" if ch.get("post_post") else "🌐 Global Default"
-    custom_stk = "✅ Custom Set" if ch.get("stickers") else "🌐 Global Default"
+        rnd_mode_str = "🎲 Random 3-Digit ON (Global)" if eff["random_round_mode"] else "🎯 Manual (Global)"
+
+    custom_pre = "✅ Custom Set" if eff["has_custom_pre_post"] else "🌐 Global Default"
+    custom_end = "✅ Custom Set" if eff["has_custom_post_post"] else "🌐 Global Default"
+    custom_winstk = "✅ Custom Set" if eff["has_custom_win_sticker"] else "🌐 Global Default"
+    custom_lossstk = "✅ Custom Set" if eff["has_custom_loss_sticker"] else "🌐 Global Default"
+    t_str = ", ".join(eff["session_times"]) if eff["session_times"] else "Manual Only"
+    t_src = "Custom" if eff["has_custom_times"] else "Global"
+    off_src = "Custom" if ch.get("pre_post_minutes_before") is not None else "Global"
 
     text = (
-        f"⚙️ **Channel Settings:** `{ch.get('name')}`\n"
+        f"⚙️ <b>Channel Settings:</b> <code>{html.escape(ch.get('name') or 'Channel')}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• **Channel ID:** `{ch.get('channel_id')}`\n"
-        f"• **Status:** {status}\n"
-        f"• **Game Title:** `{ch.get('game_title', 'WINGO 30 SEC')}`\n"
-        f"• **Current Round:** `{ch.get('current_round', 559)}`\n"
-        f"• **Round Mode:** {rnd_mode_str}\n"
-        f"• **Win Rate:** `{wr}`\n"
-        f"• **Pre-Post (30m):** {custom_pre}\n"
-        f"• **End-Post:** {custom_end}\n"
-        f"• **Stickers:** {custom_stk}\n"
+        f"• <b>Channel ID:</b> <code>{html.escape(str(ch.get('channel_id')))}</code> | {status}\n"
+        f"• <b>Game Title:</b> <code>{html.escape(ch.get('game_title', 'WINGO 30 SEC'))}</code>\n"
+        f"• <b>Current Round:</b> <code>{ch.get('current_round', 559)}</code>\n"
+        f"• <b>Round Mode:</b> {rnd_mode_str}\n"
+        f"• <b>Win Rate:</b> <code>{wr}</code>\n"
+        f"• <b>Rounds / Wait:</b> <code>{eff['rounds_count']} rounds</code> | <code>{eff['round_wait']}s</code> | <code>{html.escape(eff['pattern_mode'])}</code>\n"
+        f"• <b>Schedule (IST):</b> <code>{html.escape(t_str)} ({t_src})</code> | Pre-Post: <code>{eff['pre_post_minutes_before']}m ({off_src})</code>\n"
+        f"• <b>Pre-Post:</b> {custom_pre} | <b>End-Post:</b> {custom_end}\n"
+        f"• <b>WIN Sticker:</b> {custom_winstk} | <b>LOSS Sticker:</b> {custom_lossstk}\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👇 *Neeche button se is channel ko customize karein:*"
+        f"<i>Is channel ka koi bhi change sirf isi channel par apply hoga:</i>"
     )
 
     toggle_btn_text = "⏸️ Pause Channel" if ch.get("is_active", True) else "▶️ Resume Channel"
@@ -1887,18 +2580,183 @@ async def render_channel_menu(query, ch_idx: int, config: dict):
             InlineKeyboardButton(rnd_btn_text, callback_data=f"ch_action_random_{ch_idx}")
         ],
         [
-            InlineKeyboardButton("🎲 Set Win Rate", callback_data=f"ch_action_winrate_{ch_idx}"),
+            InlineKeyboardButton("🎲 Win Rate", callback_data=f"ch_action_winrate_{ch_idx}"),
             InlineKeyboardButton("🎮 Game Title", callback_data=f"ch_action_game_{ch_idx}")
+        ],
+        [
+            InlineKeyboardButton("📢 Pre-Post", callback_data=f"ch_action_prepost_{ch_idx}"),
+            InlineKeyboardButton("🏁 End-Post", callback_data=f"ch_action_postpost_{ch_idx}")
+        ],
+        [
+            InlineKeyboardButton("💚 WIN Sticker", callback_data=f"ch_action_winstk_{ch_idx}"),
+            InlineKeyboardButton("❤️ LOSS Sticker", callback_data=f"ch_action_lossstk_{ch_idx}")
+        ],
+        [
+            InlineKeyboardButton("⏰ Session Times", callback_data=f"ch_action_times_{ch_idx}"),
+            InlineKeyboardButton("⚙️ Rounds/Wait/Pat", callback_data=f"ch_action_adv_{ch_idx}")
+        ],
+        [
+            InlineKeyboardButton("🔗 Replace Link", callback_data=f"ch_action_repl_{ch_idx}"),
+            InlineKeyboardButton("👀 Preview Channel", callback_data=f"ch_action_prev_{ch_idx}")
         ],
         [
             InlineKeyboardButton("🚀 Run Session Now", callback_data=f"ch_action_run_{ch_idx}"),
             InlineKeyboardButton(toggle_btn_text, callback_data=f"ch_action_toggle_{ch_idx}")
         ],
         [
+            InlineKeyboardButton("🗑️ Remove Channel", callback_data=f"ch_action_del_{ch_idx}"),
             InlineKeyboardButton("🔙 Back to Channels", callback_data="btn_list_channels")
         ]
     ]
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_channel_prepost_menu(query, ch_idx: int, config: dict):
+    channels = config.get("channels", [])
+    if ch_idx < 0 or ch_idx >= len(channels):
+        await query.edit_message_text("❌ Channel nahi mila.")
+        return
+    ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
+    src = "✅ Custom Pre-Post Set" if eff["has_custom_pre_post"] else "🌐 Global Default"
+    preview = _post_preview_label(eff["pre_post"], max_len=120)
+    text = (
+        f"📢 <b>Pre-Post Settings:</b> {html.escape(ch.get('name') or 'Channel')}\n"
+        f"• <b>Source:</b> {src}\n"
+        f"• <b>Preview:</b> <code>{html.escape(preview)}</code>\n\n"
+        f"<i>Custom Pre-Post set karne par sirf isi channel ka Pre-Post badlega.</i>"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("✏️ Set Custom Pre-Post", callback_data=f"ch_pre_set_{ch_idx}"),
+            InlineKeyboardButton("📤 Send Now", callback_data=f"ch_pre_send_{ch_idx}")
+        ]
+    ]
+    if eff["has_custom_pre_post"]:
+        keyboard.append([InlineKeyboardButton("🌐 Reset to Global Default", callback_data=f"ch_pre_reset_{ch_idx}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_channel_postpost_menu(query, ch_idx: int, config: dict):
+    channels = config.get("channels", [])
+    if ch_idx < 0 or ch_idx >= len(channels):
+        await query.edit_message_text("❌ Channel nahi mila.")
+        return
+    ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
+    src = "✅ Custom End-Post Set" if eff["has_custom_post_post"] else "🌐 Global Default"
+    preview = _post_preview_label(eff["post_post"], max_len=120)
+    text = (
+        f"🏁 <b>End-Post Settings:</b> {html.escape(ch.get('name') or 'Channel')}\n"
+        f"• <b>Source:</b> {src}\n"
+        f"• <b>Preview:</b> <code>{html.escape(preview)}</code>\n\n"
+        f"<i>Custom End-Post set karne par sirf isi channel ka End-Post badlega.</i>"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("✏️ Set Custom End-Post", callback_data=f"ch_end_set_{ch_idx}"),
+            InlineKeyboardButton("📤 Send Now", callback_data=f"ch_end_send_{ch_idx}")
+        ]
+    ]
+    if eff["has_custom_post_post"]:
+        keyboard.append([InlineKeyboardButton("🌐 Reset to Global Default", callback_data=f"ch_end_reset_{ch_idx}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_channel_sticker_menu(query, ch_idx: int, kind: str, config: dict):
+    channels = config.get("channels", [])
+    if ch_idx < 0 or ch_idx >= len(channels):
+        await query.edit_message_text("❌ Channel nahi mila.")
+        return
+    ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
+    is_win = (kind == "win")
+    has_custom = eff["has_custom_win_sticker"] if is_win else eff["has_custom_loss_sticker"]
+    stk_id = eff["stickers"].get("win_sticker_id" if is_win else "loss_sticker_id", "")
+    title = "💚 WIN Sticker" if is_win else "❤️ LOSS Sticker"
+    pfx = "ch_stkw" if is_win else "ch_stkl"
+    src = "✅ Custom Set" if has_custom else "🌐 Global Default"
+    text = (
+        f"{title} <b>Settings:</b> {html.escape(ch.get('name') or 'Channel')}\n"
+        f"• <b>Source:</b> {src}\n"
+        f"• <b>Sticker ID:</b> <code>{html.escape(stk_id[:28] + '...' if len(stk_id) > 28 else (stk_id or 'Not Set'))}</code>\n\n"
+        f"<i>Custom sticker set karne par sirf isi channel ka sticker badlega.</i>"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton(f"✏️ Set Custom {'WIN' if is_win else 'LOSS'} Sticker", callback_data=f"{pfx}_set_{ch_idx}"),
+            InlineKeyboardButton("👀 Test Sticker", callback_data=f"{pfx}_send_{ch_idx}")
+        ]
+    ]
+    if has_custom:
+        keyboard.append([InlineKeyboardButton("🌐 Reset to Global Default", callback_data=f"{pfx}_reset_{ch_idx}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_channel_times_menu(query, ch_idx: int, config: dict):
+    channels = config.get("channels", [])
+    if ch_idx < 0 or ch_idx >= len(channels):
+        await query.edit_message_text("❌ Channel nahi mila.")
+        return
+    ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
+    t_str = ", ".join(eff["session_times"]) if eff["session_times"] else "Manual Only (No Auto Schedule)"
+    t_src = "Custom" if eff["has_custom_times"] else "Global Default"
+    off_src = "Custom" if ch.get("pre_post_minutes_before") is not None else "Global Default"
+    text = (
+        f"⏰ <b>Schedule Settings:</b> {html.escape(ch.get('name') or 'Channel')}\n"
+        f"• <b>Session Times (IST):</b> <code>{html.escape(t_str)}</code> ({t_src})\n"
+        f"• <b>Pre-Post Offset:</b> <code>{eff['pre_post_minutes_before']} min pehle</code> ({off_src})\n\n"
+        f"<i>Har channel ka apna alag daily time & offset ho sakta hai.</i>"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("⏰ Set Custom Times", callback_data=f"ch_tm_set_{ch_idx}"),
+            InlineKeyboardButton("⏱️ Pre-Post Offset", callback_data=f"ch_off_set_{ch_idx}")
+        ],
+        [InlineKeyboardButton("⏹️ Manual Only (Schedule OFF)", callback_data=f"ch_tm_off_{ch_idx}")]
+    ]
+    if ch.get("session_times") is not None or ch.get("pre_post_minutes_before") is not None:
+        keyboard.append([InlineKeyboardButton("🌐 Reset Times/Offset to Global", callback_data=f"ch_tm_reset_{ch_idx}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def render_channel_adv_menu(query, ch_idx: int, config: dict):
+    channels = config.get("channels", [])
+    if ch_idx < 0 or ch_idx >= len(channels):
+        await query.edit_message_text("❌ Channel nahi mila.")
+        return
+    ch = channels[ch_idx]
+    eff = get_effective_channel_settings(ch, config)
+    r_src = "Custom" if ch.get("rounds_per_session") is not None else "Global"
+    w_src = "Custom" if ch.get("interval_seconds") is not None else "Global"
+    pat = eff["pattern_mode"]
+    text = (
+        f"⚙️ <b>Advanced Settings:</b> {html.escape(ch.get('name') or 'Channel')}\n"
+        f"• <b>Rounds / Session:</b> <code>{eff['rounds_count']}</code> ({r_src})\n"
+        f"• <b>Sticker Wait Timer:</b> <code>{eff['round_wait']}s</code> ({w_src})\n"
+        f"• <b>Pattern Mode:</b> <code>{html.escape(pat)}</code>\n"
+        f"• <b>Display Name:</b> <code>{html.escape(ch.get('name') or '')}</code>"
+    )
+    next_pat_lbl = "🧠 Pattern: Smart -> Random" if pat == "smart" else "🎲 Pattern: Random -> Smart"
+    keyboard = [
+        [
+            InlineKeyboardButton("🔢 Rounds Count", callback_data=f"ch_rnds_set_{ch_idx}"),
+            InlineKeyboardButton("⏳ Sticker Wait (s)", callback_data=f"ch_wait_set_{ch_idx}")
+        ],
+        [
+            InlineKeyboardButton(next_pat_lbl, callback_data=f"ch_pat_tgl_{ch_idx}"),
+            InlineKeyboardButton("🏷️ Rename Channel", callback_data=f"ch_name_set_{ch_idx}")
+        ]
+    ]
+    if any(ch.get(k) is not None for k in ("rounds_per_session", "interval_seconds")):
+        keyboard.append([InlineKeyboardButton("🌐 Reset Rounds/Wait to Global", callback_data=f"ch_adv_reset_{ch_idx}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1958,10 +2816,25 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if data == "btn_start_session":
         channels = [c for c in config.get("channels", []) if c.get("is_active", True)]
         if not channels:
-            await query.message.reply_text("Pehle `/addchannel` karein.")
+            await query.message.reply_text("Pehle `/addchannel` karein.", parse_mode="Markdown")
+            return
+        if len(channels) >= 2:
+            await _render_target_channel_picker(
+                query.message,
+                "🚀 <b>Kis channel me prediction session START karna hai?</b>",
+                "cmd_run",
+                config,
+                edit=False,
+                include_global=True,
+                global_label="🌐 Sabhi Active Channels Me Run Karein"
+            )
             return
         for ch in channels:
-            await query.message.reply_text(f"🚀 Channel `{ch['channel_id']}` ({ch.get('name', 'VIP')}) me 6-round session START kiya ja raha hai...", parse_mode="Markdown")
+            eff = get_effective_channel_settings(ch, config)
+            await query.message.reply_text(
+                f"🚀 Channel <b>{html.escape(ch.get('name', 'VIP'))}</b> (<code>{html.escape(str(ch['channel_id']))}</code>) me {eff['rounds_count']}-round session START kiya ja raha hai...",
+                parse_mode="HTML"
+            )
             context.application.create_task(run_channel_session(context.bot, ch, config))
 
     elif data == "btn_send_prepost":
@@ -1969,15 +2842,31 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         if not channels:
             await query.message.reply_text("Pehle channel add karein.")
             return
+        if len(channels) >= 2:
+            await _render_target_channel_picker(
+                query.message,
+                "📢 <b>Kis channel me Pre-Session Post bhejna hai?</b>",
+                "cmd_pre",
+                config,
+                edit=False,
+                include_global=True,
+                global_label="🌐 Sabhi Active Channels Me Bhejein"
+            )
+            return
         for ch in channels:
-            await send_custom_post(context.bot, ch["channel_id"], config.get("pre_post"))
-            await query.message.reply_text(f"📢 Pre-session post `{ch['channel_id']}` me bhej diya gaya!", parse_mode="Markdown")
+            eff = get_effective_channel_settings(ch, config)
+            await send_custom_post(context.bot, ch["channel_id"], eff["pre_post"])
+            await query.message.reply_text(
+                f"📢 Pre-session post <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> me bhej diya gaya!",
+                parse_mode="HTML"
+            )
 
     elif data == "btn_autopost":
         await render_autopost_list(query.message, config, edit=False)
 
     elif data == "btn_editposts":
         _editpost_sessions.pop(user_id, None)
+        _admin_waiting_context.pop(user_id, None)
         _admin_waiting_state[user_id] = "waiting_for_editpost_input"
         await query.message.reply_text(_prompt_first_link_text(), parse_mode="HTML")
 
@@ -1989,6 +2878,14 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     elif data == "btn_list_channels":
         await channels_command(update, context)
+
+    elif data == "btn_help_addchannel":
+        await query.message.reply_text(
+            "➕ <b>Naya Channel Add Karein:</b>\n"
+            "<code>/addchannel &lt;channel_id&gt; [starting_round] [Name]</code>\n\n"
+            "Example:\n<code>/addchannel -1001234567890 559 VIP Club</code>",
+            parse_mode="HTML"
+        )
 
     elif data == "btn_pause_all":
         for ch in config.get("channels", []):
@@ -2023,39 +2920,105 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     elif data == "set_sticker_win":
         stk_id = _temp_sticker_cache.get(user_id)
-        if stk_id:
-            config["stickers"]["win_sticker_id"] = stk_id
-            save_config(config)
-            await query.edit_message_text("✅ Yeh sticker **WIN Sticker (80% Win Rate)** ke roop me save ho gaya! 💚")
-        else:
+        if not stk_id:
             await query.edit_message_text("⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.")
+            return
+        channels = config.get("channels", [])
+        if len(channels) >= 2:
+            _pending_target[user_id] = {"type": "sticker", "kind": "win", "file_id": stk_id}
+            await _render_target_channel_picker(
+                query,
+                "💚 <b>Yeh WIN Sticker kis channel ke liye lagana hai?</b>",
+                "t_stkw",
+                config,
+                edit=True,
+                include_global=True,
+                global_label="🌐 Sabhi Channels (Global Default)"
+            )
+            return
+        config.setdefault("stickers", {})["win_sticker_id"] = stk_id
+        for ch in channels:
+            if isinstance(ch.get("stickers"), dict):
+                ch["stickers"].pop("win_sticker_id", None)
+                if not ch["stickers"]:
+                    ch.pop("stickers", None)
+        save_config(config)
+        await query.edit_message_text("✅ Yeh sticker **WIN Sticker** ke roop me save ho gaya! 💚", parse_mode="Markdown")
 
     elif data == "set_sticker_loss":
         stk_id = _temp_sticker_cache.get(user_id)
-        if stk_id:
-            config["stickers"]["loss_sticker_id"] = stk_id
-            save_config(config)
-            await query.edit_message_text("✅ Yeh sticker **LOSS Sticker (20% Loss Rate)** ke roop me save ho gaya! ❤️")
-        else:
+        if not stk_id:
             await query.edit_message_text("⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.")
+            return
+        channels = config.get("channels", [])
+        if len(channels) >= 2:
+            _pending_target[user_id] = {"type": "sticker", "kind": "loss", "file_id": stk_id}
+            await _render_target_channel_picker(
+                query,
+                "❤️ <b>Yeh LOSS Sticker kis channel ke liye lagana hai?</b>",
+                "t_stkl",
+                config,
+                edit=True,
+                include_global=True,
+                global_label="🌐 Sabhi Channels (Global Default)"
+            )
+            return
+        config.setdefault("stickers", {})["loss_sticker_id"] = stk_id
+        for ch in channels:
+            if isinstance(ch.get("stickers"), dict):
+                ch["stickers"].pop("loss_sticker_id", None)
+                if not ch["stickers"]:
+                    ch.pop("stickers", None)
+        save_config(config)
+        await query.edit_message_text("✅ Yeh sticker **LOSS Sticker** ke roop me save ho gaya! ❤️", parse_mode="Markdown")
 
     elif data == "set_post_pre":
         post_data = _temp_post_cache.get(user_id)
-        if post_data:
-            config["pre_post"] = post_data
-            save_config(config)
-            await query.edit_message_text("✅ Yeh post **Pre-Session Announcement (30 min pehle)** set ho gaya! 📢")
-        else:
+        if not post_data:
             await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+            return
+        channels = config.get("channels", [])
+        if len(channels) >= 2:
+            _pending_target[user_id] = {"type": "post", "kind": "pre", "post_data": post_data}
+            await _render_target_channel_picker(
+                query,
+                "📢 <b>Yeh Pre-Session Post kis channel par lagana hai?</b>",
+                "t_pre",
+                config,
+                edit=True,
+                include_global=True,
+                global_label="🌐 Sabhi Channels (Global Default)"
+            )
+            return
+        config["pre_post"] = post_data
+        for ch in channels:
+            ch.pop("pre_post", None)
+        save_config(config)
+        await query.edit_message_text("✅ Yeh post **Pre-Session Announcement** set ho gaya! 📢", parse_mode="Markdown")
 
     elif data == "set_post_end":
         post_data = _temp_post_cache.get(user_id)
-        if post_data:
-            config["post_post"] = post_data
-            save_config(config)
-            await query.edit_message_text("✅ Yeh post **End-Session Announcement (Session ke baad)** set ho gaya! 🏁")
-        else:
+        if not post_data:
             await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+            return
+        channels = config.get("channels", [])
+        if len(channels) >= 2:
+            _pending_target[user_id] = {"type": "post", "kind": "end", "post_data": post_data}
+            await _render_target_channel_picker(
+                query,
+                "🏁 <b>Yeh End-Session Post kis channel par lagana hai?</b>",
+                "t_end",
+                config,
+                edit=True,
+                include_global=True,
+                global_label="🌐 Sabhi Channels (Global Default)"
+            )
+            return
+        config["post_post"] = post_data
+        for ch in channels:
+            ch.pop("post_post", None)
+        save_config(config)
+        await query.edit_message_text("✅ Yeh post **End-Session Announcement** set ho gaya! 🏁", parse_mode="Markdown")
 
     elif data == "set_post_autopost":
         post_data = _temp_post_cache.get(user_id)
@@ -2068,6 +3031,184 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             )
         else:
             await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+
+    # --- TARGET CHANNEL PICKERS (STICKERS, POSTS, AUTOPOST, REPLACE, COMMANDS) ---
+    elif data == "t_cancel":
+        _pending_target.pop(user_id, None)
+        _autopost_draft.pop(user_id, None)
+        _clear_user_states(user_id)
+        await query.edit_message_text("❌ Action cancel kar diya gaya.")
+
+    elif data.startswith(("t_stkw_", "t_stkl_")):
+        pending = _pending_target.get(user_id) or {}
+        stk_id = pending.get("file_id") or _temp_sticker_cache.get(user_id)
+        if not stk_id:
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text("⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.")
+            return
+        is_win = data.startswith("t_stkw_")
+        key = "win_sticker_id" if is_win else "loss_sticker_id"
+        label = "WIN Sticker 💚" if is_win else "LOSS Sticker ❤️"
+        channels = config.get("channels", [])
+        if data.endswith("_all"):
+            config.setdefault("stickers", {})[key] = stk_id
+            for ch in channels:
+                if isinstance(ch.get("stickers"), dict):
+                    ch["stickers"].pop(key, None)
+                    if not ch["stickers"]:
+                        ch.pop("stickers", None)
+            save_config(config)
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text(f"✅ <b>{label}</b> Sabhi Channels (Global Default) ke liye save ho gaya!", parse_mode="HTML")
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            ch = channels[ch_idx]
+            ch.setdefault("stickers", {})[key] = stk_id
+            save_config(config)
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text(
+                f"✅ <b>{label}</b> sirf <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ke liye save ho gaya!\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith(("t_pre_", "t_end_")):
+        pending = _pending_target.get(user_id) or {}
+        post_data = pending.get("post_data") or _temp_post_cache.get(user_id)
+        if not post_data:
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text("⚠️ Post cache expire ho gaya. Dubara post bhejein.")
+            return
+        is_pre = data.startswith("t_pre_")
+        field = "pre_post" if is_pre else "post_post"
+        label = "Pre-Session Post 📢" if is_pre else "End-Session Post 🏁"
+        channels = config.get("channels", [])
+        if data.endswith("_all"):
+            config[field] = post_data
+            for ch in channels:
+                ch.pop(field, None)
+            save_config(config)
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text(f"✅ <b>{label}</b> Sabhi Channels (Global Default) par save ho gaya!", parse_mode="HTML")
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            ch = channels[ch_idx]
+            ch[field] = post_data
+            save_config(config)
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text(
+                f"✅ <b>{label}</b> sirf <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> par save ho gaya!\n<i>(Dusre channels unchanged hain)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("t_ap_"):
+        draft = _autopost_draft.get(user_id)
+        if not draft or not draft.get("post_data"):
+            _pending_target.pop(user_id, None)
+            await query.edit_message_text("⚠️ Auto-Post draft expire ho gaya. Dubara `/autopost add` karein.", parse_mode="Markdown")
+            return
+        channels = config.get("channels", [])
+        if data == "t_ap_all":
+            await _finalize_autopost_create(query.message, context.job_queue, config, user_id, draft, [])
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            await _finalize_autopost_create(query.message, context.job_queue, config, user_id, draft, [channels[ch_idx]["channel_id"]])
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+
+    elif data.startswith("t_repl_"):
+        pending = _pending_target.pop(user_id, None)
+        if not pending or pending.get("type") != "replace":
+            await query.edit_message_text("⚠️ Link replace request expire ho gayi. Dubara `/replacelink` run karein.", parse_mode="Markdown")
+            return
+        old_link, new_link = pending["old_link"], pending["new_link"]
+        channels = config.get("channels", [])
+        if data == "t_repl_all":
+            target_ids = None
+            lbl = "Sabhi Channels"
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            ch = channels[ch_idx]
+            target_ids = [ch["channel_id"]]
+            lbl = ch.get("name") or ch["channel_id"]
+        await query.edit_message_text(f"🔎 <b>{html.escape(lbl)}</b> ke liye link replace scan start ho raha hai...", parse_mode="HTML")
+        await _run_global_link_replace(query.message, context.bot, user_id, config, old_link, new_link, target_channel_ids=target_ids)
+
+    elif data.startswith("cmd_run_"):
+        channels = config.get("channels", [])
+        active = [c for c in channels if c.get("is_active", True)]
+        if data == "cmd_run_all":
+            target_list = active
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            target_list = [channels[ch_idx]]
+        if not target_list:
+            await query.edit_message_text("⚠️ Koi active channel nahi mila.")
+            return
+        names = ", ".join(html.escape(c.get("name") or str(c["channel_id"])) for c in target_list)
+        await query.edit_message_text(f"🚀 Session START ho raha hai: <b>{names}</b>", parse_mode="HTML")
+        for ch in target_list:
+            context.application.create_task(run_channel_session(context.bot, ch, config))
+
+    elif data.startswith("cmd_pre_"):
+        channels = config.get("channels", [])
+        if data == "cmd_pre_all":
+            target_list = [c for c in channels if c.get("is_active", True)]
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            target_list = [channels[ch_idx]]
+        if not target_list:
+            await query.edit_message_text("⚠️ Koi active channel nahi mila.")
+            return
+        sent_names = []
+        for ch in target_list:
+            eff = get_effective_channel_settings(ch, config)
+            await send_custom_post(context.bot, ch["channel_id"], eff["pre_post"])
+            sent_names.append(f"{html.escape(ch.get('name') or str(ch['channel_id']))} ({'Custom' if eff['has_custom_pre_post'] else 'Global'})")
+        await query.edit_message_text("📢 Pre-session post bhej diya gaya:\n• " + "\n• ".join(sent_names), parse_mode="HTML")
+
+    elif data.startswith("cmd_post_"):
+        channels = config.get("channels", [])
+        if data == "cmd_post_all":
+            target_list = [c for c in channels if c.get("is_active", True)]
+        else:
+            ch_idx = int(data.split("_")[-1])
+            if ch_idx < 0 or ch_idx >= len(channels):
+                await query.edit_message_text("❌ Channel nahi mila.")
+                return
+            target_list = [channels[ch_idx]]
+        if not target_list:
+            await query.edit_message_text("⚠️ Koi active channel nahi mila.")
+            return
+        sent_names = []
+        for ch in target_list:
+            eff = get_effective_channel_settings(ch, config)
+            await send_custom_post(context.bot, ch["channel_id"], eff["post_post"])
+            sent_names.append(f"{html.escape(ch.get('name') or str(ch['channel_id']))} ({'Custom' if eff['has_custom_post_post'] else 'Global'})")
+        await query.edit_message_text("🏁 End-session post bhej diya gaya:\n• " + "\n• ".join(sent_names), parse_mode="HTML")
 
     # --- AUTO-POST CALLBACKS ---
     elif data == "ap_list":
@@ -2085,6 +3226,36 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         ap_id = int(data.split("_")[2])
         await render_autopost_menu(query, ap_id, config)
 
+    elif data.startswith("ap_channels_"):
+        ap_id = int(data.split("_")[2])
+        await render_autopost_channel_picker(query, ap_id, config)
+
+    elif data.startswith("ap_ch_all_"):
+        ap_id = int(data.split("_")[3])
+        ap = _find_autopost(config, ap_id)
+        if ap:
+            ap["channels"] = []
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+        await render_autopost_channel_picker(query, ap_id, config)
+
+    elif data.startswith("ap_ch_tgl_"):
+        parts = data.split("_")
+        ap_id = int(parts[3])
+        ch_idx = int(parts[4])
+        ap = _find_autopost(config, ap_id)
+        channels = config.get("channels", [])
+        if ap and 0 <= ch_idx < len(channels):
+            cid = str(channels[ch_idx].get("channel_id", "")).strip()
+            raw_list = [str(c).strip() for c in (ap.get("channels") or []) if str(c).strip()]
+            if any(c.lower() == cid.lower() for c in raw_list):
+                ap["channels"] = [c for c in raw_list if c.lower() != cid.lower()]
+            else:
+                ap["channels"] = raw_list + [cid]
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+        await render_autopost_channel_picker(query, ap_id, config)
+
     elif data.startswith("ap_send_"):
         ap_id = int(data.split("_")[2])
         ap = _find_autopost(config, ap_id)
@@ -2092,7 +3263,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await query.edit_message_text("❌ Auto-Post nahi mila.")
             return
         sent = await broadcast_autopost(context.bot, config, ap)
-        links_txt = "\n".join(f"• {html.escape(s['link'])}" for s in sent) or "Koi active channel nahi mila."
+        links_txt = "\n".join(f"• {html.escape(s['link'])}" for s in sent) or "Koi active target channel nahi mila."
         await query.message.reply_text(f"🚀 <b>Auto-Post #{ap_id} Sent:</b>\n\n{links_txt}", parse_mode="HTML")
 
     elif data.startswith("ap_toggle_"):
@@ -2186,12 +3357,14 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         if not old_s:
             await query.message.reply_text("⚠️ Koi recent replacement nahi mila.")
             return
-        count = replace_in_saved_config_posts(config, old_s, new_s)
+        scoped_ids = sess.get("target_channel_ids")
+        count = replace_in_saved_config_posts(config, old_s, new_s, target_channel_ids=scoped_ids)
         save_config(config)
-        await query.message.reply_text(f"✅ {count} saved bot post(s) (Pre-Post / Auto-Posts) me bhi link update kar diya gaya!", parse_mode="Markdown")
+        scope_msg = " (sirf is channel ke saved posts)" if scoped_ids else " (Pre-Post / End-Post / Auto-Posts)"
+        await query.message.reply_text(f"✅ <b>{count}</b> saved post(s){scope_msg} me link update kar diya gaya!", parse_mode="HTML")
 
     elif data == "ep_cancel":
-        _admin_waiting_state.pop(user_id, None)
+        _clear_user_states(user_id)
         _editpost_sessions.pop(user_id, None)
         await query.edit_message_text("✅ Edit session close kar diya gaya.")
 
@@ -2203,7 +3376,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     elif data.startswith("ch_action_toggle_"):
         ch_idx = int(data.split("_")[3])
         channels = config.get("channels", [])
-        if ch_idx < len(channels):
+        if 0 <= ch_idx < len(channels):
             channels[ch_idx]["is_active"] = not channels[ch_idx].get("is_active", True)
             save_config(config)
             await render_channel_menu(query, ch_idx, config)
@@ -2211,7 +3384,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     elif data.startswith("ch_action_random_"):
         ch_idx = int(data.split("_")[3])
         channels = config.get("channels", [])
-        if ch_idx < len(channels):
+        if 0 <= ch_idx < len(channels):
             ch = channels[ch_idx]
             eff = get_effective_channel_settings(ch, config)
             ch["random_round_mode"] = not eff["random_round_mode"]
@@ -2221,61 +3394,372 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     elif data.startswith("ch_action_run_"):
         ch_idx = int(data.split("_")[3])
         channels = config.get("channels", [])
-        if ch_idx < len(channels):
+        if 0 <= ch_idx < len(channels):
             target_ch = channels[ch_idx]
-            await query.message.reply_text(f"🚀 Channel `{target_ch.get('name')}` ({target_ch.get('channel_id')}) me session START ho gaya!", parse_mode="Markdown")
+            eff = get_effective_channel_settings(target_ch, config)
+            await query.message.reply_text(
+                f"🚀 Channel <b>{html.escape(target_ch.get('name') or 'VIP')}</b> (<code>{html.escape(str(target_ch.get('channel_id')))}</code>) me {eff['rounds_count']}-round session START ho gaya!",
+                parse_mode="HTML"
+            )
             context.application.create_task(run_channel_session(context.bot, target_ch, config))
 
     elif data.startswith("ch_action_round_"):
         ch_idx = int(data.split("_")[3])
-        ch = config.get("channels", [])[ch_idx]
-        await query.message.reply_text(
-            f"🎯 **Round Number Badlna:**\n\n"
-            f"Command likhein:\n`/setround {ch.get('channel_id')} <new_round>`\n\n"
-            f"Example: `/setround {ch.get('channel_id')} 655`",
-            parse_mode="Markdown"
-        )
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_round"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🎯 <b>Set Round for {html.escape(ch.get('name') or str(ch['channel_id']))}</b>\n"
+                f"Current Round: <code>{ch.get('current_round', 559)}</code>\n\n"
+                f"Naya round number reply me bhejein (e.g. <code>655</code>):\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_action_game_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_gametitle"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🎮 <b>Set Game Title for {html.escape(ch.get('name') or str(ch['channel_id']))}</b>\n"
+                f"Current Title: <code>{html.escape(ch.get('game_title', 'WINGO 30 SEC'))}</code>\n\n"
+                f"Naya Game Title reply me bhejein (e.g. <code>WINGO 1 MIN</code>):\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
 
     elif data.startswith("ch_action_winrate_"):
         ch_idx = int(data.split("_")[3])
-        ch = config.get("channels", [])[ch_idx]
-        keyboard = [
-            [
-                InlineKeyboardButton("70%", callback_data=f"ch_set_wr_{ch_idx}_70"),
-                InlineKeyboardButton("75%", callback_data=f"ch_set_wr_{ch_idx}_75"),
-                InlineKeyboardButton("80%", callback_data=f"ch_set_wr_{ch_idx}_80"),
-                InlineKeyboardButton("85%", callback_data=f"ch_set_wr_{ch_idx}_85"),
-                InlineKeyboardButton("90%", callback_data=f"ch_set_wr_{ch_idx}_90")
-            ],
-            [
-                InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}")
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            keyboard = [
+                [
+                    InlineKeyboardButton("60%", callback_data=f"ch_set_wr_{ch_idx}_60"),
+                    InlineKeyboardButton("70%", callback_data=f"ch_set_wr_{ch_idx}_70"),
+                    InlineKeyboardButton("75%", callback_data=f"ch_set_wr_{ch_idx}_75"),
+                    InlineKeyboardButton("80%", callback_data=f"ch_set_wr_{ch_idx}_80"),
+                ],
+                [
+                    InlineKeyboardButton("85%", callback_data=f"ch_set_wr_{ch_idx}_85"),
+                    InlineKeyboardButton("90%", callback_data=f"ch_set_wr_{ch_idx}_90"),
+                    InlineKeyboardButton("95%", callback_data=f"ch_set_wr_{ch_idx}_95"),
+                    InlineKeyboardButton("✏️ Custom %", callback_data=f"ch_wr_cust_{ch_idx}"),
+                ],
+                [
+                    InlineKeyboardButton("🌐 Reset to Global Default", callback_data=f"ch_wr_reset_{ch_idx}"),
+                    InlineKeyboardButton("🔙 Back to Channel", callback_data=f"manage_ch_{ch_idx}"),
+                ]
             ]
-        ]
-        await query.edit_message_text(
-            f"🎲 **Select Win Rate for:** `{ch.get('name')}`\n"
-            f"Kripya niche diye options me se choose karein ya command se set karein:\n"
-            f"`/setwinrate {ch.get('channel_id')} 85`",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+            await query.edit_message_text(
+                f"🎲 <b>Select Win Rate for:</b> <code>{html.escape(ch.get('name') or str(ch['channel_id']))}</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
 
     elif data.startswith("ch_set_wr_"):
         parts = data.split("_")
         ch_idx = int(parts[3])
         pct = int(parts[4])
         channels = config.get("channels", [])
-        if ch_idx < len(channels):
-            channels[ch_idx]["win_rate"] = pct / 100.0
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx]["win_rate"] = round(pct / 100.0, 4)
             save_config(config)
-            await query.answer(f"Win Rate set to {pct}%!")
             await render_channel_menu(query, ch_idx, config)
 
-    elif data.startswith("ch_action_game_"):
+    elif data.startswith("ch_wr_cust_"):
         ch_idx = int(data.split("_")[3])
-        ch = config.get("channels", [])[ch_idx]
-        await query.message.reply_text(
-            f"🎮 **Game Title Badlna:**\n\n"
-            f"Command likhein:\n`/setgametitle {ch.get('channel_id')} <title>`\n\n"
-            f"Example:\n`/setgametitle {ch.get('channel_id')} WINGO 1 MIN`",
-            parse_mode="Markdown"
-        )
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_winrate"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🎲 <b>{html.escape(ch.get('name') or 'Channel')}</b> ke liye custom Win Rate % bhejein (0–100, e.g. <code>82</code>), ya <code>global</code>:",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_wr_reset_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx].pop("win_rate", None)
+            save_config(config)
+            await render_channel_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_prepost_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_prepost_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_pre_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_prepost"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"📢 Ab <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ke liye Custom Pre-Post bhejein (Text / Photo / Video + Caption + Buttons):\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_pre_send_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            eff = get_effective_channel_settings(ch, config)
+            await send_custom_post(context.bot, ch["channel_id"], eff["pre_post"])
+            await query.message.reply_text(
+                f"📢 Pre-Post <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> me bhej diya gaya!",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_pre_reset_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx].pop("pre_post", None)
+            save_config(config)
+            await render_channel_prepost_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_postpost_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_postpost_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_end_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_postpost"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🏁 Ab <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ke liye Custom End-Post bhejein (Text / Photo / Video + Caption + Buttons):\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_end_send_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            eff = get_effective_channel_settings(ch, config)
+            await send_custom_post(context.bot, ch["channel_id"], eff["post_post"])
+            await query.message.reply_text(
+                f"🏁 End-Post <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> me bhej diya gaya!",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_end_reset_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx].pop("post_post", None)
+            save_config(config)
+            await render_channel_postpost_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_winstk_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_sticker_menu(query, ch_idx, "win", config)
+
+    elif data.startswith("ch_action_lossstk_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_sticker_menu(query, ch_idx, "loss", config)
+
+    elif data.startswith(("ch_stkw_", "ch_stkl_")):
+        parts = data.split("_")
+        action = parts[2]
+        ch_idx = int(parts[3])
+        is_win = data.startswith("ch_stkw_")
+        channels = config.get("channels", [])
+        if ch_idx < 0 or ch_idx >= len(channels):
+            await query.edit_message_text("❌ Channel nahi mila.")
+            return
+        ch = channels[ch_idx]
+        key = "win_sticker_id" if is_win else "loss_sticker_id"
+        if action == "set":
+            _admin_waiting_state[user_id] = "waiting_ch_winsticker" if is_win else "waiting_ch_losssticker"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            lbl = "WIN 💚" if is_win else "LOSS ❤️"
+            await query.message.reply_text(
+                f"🎯 Ab <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ke liye apna <b>{lbl} Sticker</b> bhejein:\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+        elif action == "send":
+            eff = get_effective_channel_settings(ch, config)
+            stk_id = eff["stickers"].get(key)
+            if stk_id:
+                try:
+                    await context.bot.send_sticker(chat_id=query.message.chat_id, sticker=stk_id)
+                except Exception as e:
+                    await query.message.reply_text(f"⚠️ Sticker send error: {e}")
+            else:
+                await query.message.reply_text("⚠️ Sticker set nahi hai.")
+        elif action == "reset":
+            if isinstance(ch.get("stickers"), dict):
+                ch["stickers"].pop(key, None)
+                if not ch["stickers"]:
+                    ch.pop("stickers", None)
+                save_config(config)
+            await render_channel_sticker_menu(query, ch_idx, "win" if is_win else "loss", config)
+
+    elif data.startswith("ch_action_times_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_times_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_tm_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_times"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"⏰ <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ke liye Custom IST Times bhejein (24-hr):\n"
+                f"Example: <code>11:00 17:30 23:00</code>\n"
+                f"Ya <code>global</code> (Global use karein) / <code>off</code> (Manual only).\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_off_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_offset"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"⏱️ <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> me Pre-Post session se kitne minutes pehle jaye?\n"
+                f"0–180 me number bhejein (e.g. <code>30</code>), ya <code>global</code>:",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_tm_off_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx]["session_times"] = []
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await render_channel_times_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_tm_reset_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx].pop("session_times", None)
+            channels[ch_idx].pop("pre_post_minutes_before", None)
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await render_channel_times_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_adv_"):
+        ch_idx = int(data.split("_")[3])
+        await render_channel_adv_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_rnds_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_rounds"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🔢 <b>{html.escape(ch.get('name') or 'Channel')}</b> me ek session me kitne rounds chahiye? (1–20, e.g. <code>6</code>), ya <code>global</code>:",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_wait_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_wait"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"⏳ <b>{html.escape(ch.get('name') or 'Channel')}</b> me sticker wait seconds bhejein (5–300, e.g. <code>30</code>), ya <code>global</code>:",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_pat_tgl_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            eff = get_effective_channel_settings(ch, config)
+            ch["pattern_mode"] = "random" if eff["pattern_mode"] == "smart" else "smart"
+            save_config(config)
+            await render_channel_adv_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_name_set_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _admin_waiting_state[user_id] = "waiting_ch_name"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🏷️ <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> ka naya Display Name bhejein:\n<i>(Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_adv_reset_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            channels[ch_idx].pop("rounds_per_session", None)
+            channels[ch_idx].pop("interval_seconds", None)
+            save_config(config)
+            await render_channel_adv_menu(query, ch_idx, config)
+
+    elif data.startswith("ch_action_repl_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            _editpost_sessions[user_id] = {"target_channel_ids": [ch["channel_id"]]}
+            _admin_waiting_state[user_id] = "waiting_for_editpost_input"
+            _admin_waiting_context[user_id] = {"channel_id": ch["channel_id"]}
+            await query.message.reply_text(
+                f"🔗 <b>Link Replace (Sirf {html.escape(ch.get('name') or str(ch['channel_id']))}):</b>\n\n"
+                f"<b>1st Link (Old)</b> bhejein — ya ek saath <code>old =&gt; new</code> ya 2 lines par dono links bhejein.\n"
+                f"<i>(Sirf is channel ke posts aur custom Pre/End/Auto-Posts scan honge. Cancel: /cancel)</i>",
+                parse_mode="HTML"
+            )
+
+    elif data.startswith("ch_action_prev_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            await _send_channel_preview(context.bot, query.message.chat_id, channels[ch_idx], config)
+
+    elif data.startswith("ch_action_del_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            ch = channels[ch_idx]
+            keyboard = [
+                [
+                    InlineKeyboardButton("🗑️ Haan, Remove Karein", callback_data=f"ch_del_yes_{ch_idx}"),
+                    InlineKeyboardButton("❌ Cancel", callback_data=f"manage_ch_{ch_idx}")
+                ]
+            ]
+            await query.edit_message_text(
+                f"⚠️ Kya aap pakka <b>{html.escape(ch.get('name') or str(ch['channel_id']))}</b> (<code>{html.escape(str(ch['channel_id']))}</code>) ko bot list se remove karna chahte hain?",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+
+    elif data.startswith("ch_del_yes_"):
+        ch_idx = int(data.split("_")[3])
+        channels = config.get("channels", [])
+        if 0 <= ch_idx < len(channels):
+            removed = channels.pop(ch_idx)
+            save_config(config)
+            _reschedule_jobs(context.job_queue, config)
+            await query.answer(f"Removed {removed.get('name') or removed.get('channel_id')}")
+        await channels_command(update, context)

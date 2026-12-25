@@ -653,13 +653,19 @@ async def discover_and_replace_link_across_channels(
     new_link: str,
     max_pages: Optional[int] = None,
     progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
-    cancel_check: Optional[Callable[[], bool]] = None
+    cancel_check: Optional[Callable[[], bool]] = None,
+    target_channel_ids: Optional[List[str]] = None
 ) -> Dict:
     """
-    Finds every post across configured channels containing `old_link` (full public channel web archive
-    down to post #1, pinned messages, and tracked_posts.json) and replaces it with `new_link`.
+    Finds every post across configured channels (or scoped `target_channel_ids`) containing `old_link`
+    and replaces it with `new_link`.
     """
-    channels = config.get("channels", [])
+    all_channels = config.get("channels", [])
+    if target_channel_ids:
+        scope = {str(cid).strip().lower() for cid in target_channel_ids if str(cid).strip()}
+        channels = [c for c in all_channels if str(c.get("channel_id", "")).strip().lower() in scope]
+    else:
+        channels = all_channels
 
     candidates: List[Dict] = []
     seen = set()
@@ -827,11 +833,57 @@ async def discover_and_replace_link_across_channels(
     }
 
 
-def replace_in_saved_config_posts(config: dict, old_str: str, new_str: str) -> int:
-    """Replaces old_str -> new_str inside saved pre_post, post_post, and auto_posts."""
+def _saved_post_has_str(post_obj: Optional[dict], needle: str) -> bool:
+    return isinstance(post_obj, dict) and (
+        needle in (post_obj.get("text") or "") or needle in (post_obj.get("caption") or "")
+    )
+
+
+def count_saved_config_matches(config: dict, old_str: str, target_channel_ids: Optional[List[str]] = None) -> int:
+    """Counts saved config posts matching `old_str`, optionally scoped to specific channels."""
+    if not old_str:
+        return 0
+    scope = {str(c).strip().lower() for c in (target_channel_ids or []) if str(c).strip()}
+    cnt = 0
+    if not scope:
+        for key in ("pre_post", "post_post"):
+            if _saved_post_has_str(config.get(key), old_str):
+                cnt += 1
+        for ap in config.get("auto_posts", []):
+            if _saved_post_has_str(ap, old_str):
+                cnt += 1
+        for ch in config.get("channels", []):
+            for key in ("pre_post", "post_post"):
+                if _saved_post_has_str(ch.get(key), old_str):
+                    cnt += 1
+        return cnt
+
+    for ch in config.get("channels", []):
+        cid = str(ch.get("channel_id", "")).strip().lower()
+        if cid not in scope:
+            continue
+        if _saved_post_has_str(ch.get("pre_post") or config.get("pre_post"), old_str):
+            cnt += 1
+        if _saved_post_has_str(ch.get("post_post") or config.get("post_post"), old_str):
+            cnt += 1
+    for ap in config.get("auto_posts", []):
+        ap_ch = [str(c).strip().lower() for c in (ap.get("channels") or []) if str(c).strip()]
+        if ap_ch and all(c in scope for c in ap_ch) and _saved_post_has_str(ap, old_str):
+            cnt += 1
+    return cnt
+
+
+def replace_in_saved_config_posts(
+    config: dict,
+    old_str: str,
+    new_str: str,
+    target_channel_ids: Optional[List[str]] = None
+) -> int:
+    """Replaces old_str -> new_str inside saved pre_post, post_post, and auto_posts (supports per-channel scope)."""
     if not old_str:
         return 0
 
+    import copy
     updated_count = 0
 
     def _replace_post_obj(post_obj: Optional[dict]) -> bool:
@@ -845,17 +897,38 @@ def replace_in_saved_config_posts(config: dict, old_str: str, new_str: str) -> i
                 changed = True
         return changed
 
-    for key in ("pre_post", "post_post"):
-        if _replace_post_obj(config.get(key)):
-            updated_count += 1
-
-    for ap in config.get("auto_posts", []):
-        if _replace_post_obj(ap):
-            updated_count += 1
+    scope = {str(c).strip().lower() for c in (target_channel_ids or []) if str(c).strip()}
+    if not scope:
+        for key in ("pre_post", "post_post"):
+            if _replace_post_obj(config.get(key)):
+                updated_count += 1
+        for ap in config.get("auto_posts", []):
+            if _replace_post_obj(ap):
+                updated_count += 1
+        for ch in config.get("channels", []):
+            for key in ("pre_post", "post_post"):
+                if _replace_post_obj(ch.get(key)):
+                    updated_count += 1
+        return updated_count
 
     for ch in config.get("channels", []):
+        cid = str(ch.get("channel_id", "")).strip().lower()
+        if cid not in scope:
+            continue
         for key in ("pre_post", "post_post"):
-            if _replace_post_obj(ch.get(key)):
+            if ch.get(key):
+                if _replace_post_obj(ch[key]):
+                    updated_count += 1
+            elif config.get(key):
+                cloned = copy.deepcopy(config[key])
+                if _replace_post_obj(cloned):
+                    ch[key] = cloned
+                    updated_count += 1
+
+    for ap in config.get("auto_posts", []):
+        ap_ch = [str(c).strip().lower() for c in (ap.get("channels") or []) if str(c).strip()]
+        if ap_ch and all(c in scope for c in ap_ch):
+            if _replace_post_obj(ap):
                 updated_count += 1
 
     return updated_count

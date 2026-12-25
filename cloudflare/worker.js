@@ -199,18 +199,34 @@ function findChannel(channels, channelId) {
 
 function getEffectiveChannelSettings(channelCfg, config) {
   const sess = config.session_settings || {};
-  const roundsCount = Number(channelCfg.rounds_per_session || sess.rounds_per_session || 6);
-  const roundWait = Number(channelCfg.interval_seconds || sess.round_wait_seconds || 30);
-  const nextDelay = Number(channelCfg.next_round_delay || sess.next_round_delay || 5);
-  const winRate = channelCfg.win_rate !== undefined && channelCfg.win_rate !== null
+  const hasCustomRounds = channelCfg.rounds_per_session !== undefined && channelCfg.rounds_per_session !== null;
+  const hasCustomWait = channelCfg.interval_seconds !== undefined && channelCfg.interval_seconds !== null;
+  const hasCustomDelay = channelCfg.next_round_delay !== undefined && channelCfg.next_round_delay !== null;
+  const hasCustomWinRate = channelCfg.win_rate !== undefined && channelCfg.win_rate !== null;
+  const hasCustomRandom = channelCfg.random_round_mode !== undefined && channelCfg.random_round_mode !== null;
+  const hasCustomTimes = Array.isArray(channelCfg.session_times);
+  const hasCustomOffset = channelCfg.pre_post_minutes_before !== undefined && channelCfg.pre_post_minutes_before !== null;
+
+  const roundsCount = Number(hasCustomRounds ? channelCfg.rounds_per_session : (sess.rounds_per_session || 6));
+  const roundWait = Number(hasCustomWait ? channelCfg.interval_seconds : (sess.round_wait_seconds || 30));
+  const nextDelay = Number(hasCustomDelay ? channelCfg.next_round_delay : (sess.next_round_delay || 5));
+  const winRate = hasCustomWinRate
     ? Number(channelCfg.win_rate)
     : Number(sess.win_rate ?? 0.8);
   const globalRandom = sess.random_round_mode !== undefined && sess.random_round_mode !== null
     ? Boolean(sess.random_round_mode)
     : true;
-  const randomRoundMode = channelCfg.random_round_mode !== undefined && channelCfg.random_round_mode !== null
+  const randomRoundMode = hasCustomRandom
     ? Boolean(channelCfg.random_round_mode)
     : globalRandom;
+
+  const rawTimes = hasCustomTimes
+    ? channelCfg.session_times
+    : (sess.session_times || ['11:00', '23:00']);
+  const sessionTimes = Array.from(new Set(rawTimes.map((t) => String(t).trim()).filter(Boolean)));
+  const prePostMinutesBefore = hasCustomOffset
+    ? Number(channelCfg.pre_post_minutes_before)
+    : Number(sess.pre_post_minutes_before ?? 30);
 
   const chStk = channelCfg.stickers || {};
   const globStk = config.stickers || {};
@@ -227,7 +243,21 @@ function getEffectiveChannelSettings(channelCfg, config) {
     randomRoundMode,
     stickers,
     prePost: channelCfg.pre_post || config.pre_post || {},
-    postPost: channelCfg.post_post || config.post_post || {}
+    postPost: channelCfg.post_post || config.post_post || {},
+    sessionTimes,
+    prePostMinutesBefore,
+    patternMode: channelCfg.pattern_mode || 'smart',
+    hasCustomRounds,
+    hasCustomWait,
+    hasCustomDelay,
+    hasCustomWinRate,
+    hasCustomRandom,
+    hasCustomTimes,
+    hasCustomOffset,
+    hasCustomPrePost: Boolean(channelCfg.pre_post),
+    hasCustomPostPost: Boolean(channelCfg.post_post),
+    hasCustomWinSticker: Boolean(chStk.win_sticker_id),
+    hasCustomLossSticker: Boolean(chStk.loss_sticker_id)
   };
 }
 
@@ -245,20 +275,21 @@ function buildAdminStartPanel(config) {
     : '🎯 OFF (Manual `/setround`)';
   const text =
     '🤖 **WINGO 30 SEC Prediction Master Admin Panel**\n\n' +
-    '⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM\n' +
-    '📢 **Pre-Post:** 30 minute pehle (10:30 AM & 10:30 PM)\n' +
+    '⚡ **Session Timing:** Subah 11:00 AM aur Raat 11:00 PM *(Global Default)*\n' +
+    '📢 **Pre-Post:** 30 minute pehle *(Per-Channel customize karein `/channels` me)*\n' +
     '🎯 **Session:** 6 Rounds (80% Win Rate / 20% Loss Rate)\n' +
     `🔢 **Round Number Mode:** ${modeLabel}\n` +
     '🏁 **Post-Post:** 6th Round ke baad automatically send hoga\n\n' +
     '📌 **Quick Admin Actions:**\n' +
+    '• `/channels` - **Har channel ko alag-alag customize karein**\n' +
     '• `/autopost` - Custom Auto-Posts schedule & manage karein\n' +
-    '• `/replacelink` ya `/editpost` - 1st link ko sabhi posts me 2nd link se replace karein\n' +
+    '• `/replacelink` ya `/editpost` - Link replace karein (Channel select ke saath)\n' +
     '• `/editposts` - Multiple channel posts ko ek saath edit karein\n' +
     '• `/randomround` - Random 3-digit round (+1 × 6 rounds) ON/OFF karein\n' +
-    '• `/setprepost` - 30 min pehle wala post set karein\n' +
-    '• `/setpostpost` - Session end hone ke baad wala post set karein\n' +
+    '• `/setprepost` - Pre-Post set karein (Channel choice ke saath)\n' +
+    '• `/setpostpost` - End-Post set karein (Channel choice ke saath)\n' +
     '• `/status` - Bot live status aur upcoming schedule dekhein\n' +
-    '• `/settimes` - Session ke timing change karein (e.g. /settimes 11:00 16:00 23:00)\n' +
+    '• `/settimes` - Session timings badlein (Global ya Per-Channel)\n' +
     '• `/preview` - Saved posts aur stickers ka preview dekhein\n' +
     '• `/startsession` - Abhi 6-round session start karein\n' +
     '• `/help` - Sabhi commands ki list\n';
@@ -362,13 +393,16 @@ export class WingoBotDO extends DurableObject {
   }
 
   loadAdminSessions() {
-    return this.getState('admin_sessions', {
-      waitingState: {},
-      tempSticker: {},
-      tempPost: {},
-      autopostDraft: {},
-      editSessions: {}
-    });
+    const s = this.getState('admin_sessions', null) || {};
+    return {
+      waitingState: s.waitingState || {},
+      waitingContext: s.waitingContext || {},
+      pendingTarget: s.pendingTarget || {},
+      tempSticker: s.tempSticker || {},
+      tempPost: s.tempPost || {},
+      autopostDraft: s.autopostDraft || {},
+      editSessions: s.editSessions || {}
+    };
   }
 
   saveAdminSessions(sess) {
@@ -503,7 +537,14 @@ export class WingoBotDO extends DurableObject {
     if (eff.randomRoundMode) {
       const startRound = generateRandom3DigitStart(eff.roundsCount);
       channelCfg.current_round = startRound;
-      this.saveConfig(config);
+      const freshCfg = this.loadConfig();
+      const freshCh = findChannel(freshCfg.channels, cid);
+      if (freshCh) {
+        freshCh.current_round = startRound;
+        this.saveConfig(freshCfg);
+      } else {
+        this.saveConfig(config);
+      }
     }
     await this.upsertTask(taskId, 'session', Date.now() + 50, {
       channel_id: cid,
@@ -568,7 +609,12 @@ export class WingoBotDO extends DurableObject {
         if (!res.ok) {
           throw new Error(res.description || 'Failed to send prediction');
         }
-        this.saveConfig(cfg);
+        const latestCfg = this.loadConfig();
+        const latestCh = findChannel(latestCfg.channels, st.channel_id);
+        if (latestCh) {
+          latestCh.current_round = ch.current_round;
+          this.saveConfig(latestCfg);
+        }
         this.savePatternStates(patternStates);
         this.recordTrackedPost(ch.channel_id, res.result.message_id, []);
 
@@ -651,7 +697,12 @@ export class WingoBotDO extends DurableObject {
     };
 
     if (st.phase === 'init_channels') {
-      const channels = (cfg.channels || []).map((c) => String(c.channel_id || '').trim()).filter(Boolean);
+      const targetSet = st.targetChannelIds && st.targetChannelIds.length
+        ? new Set(st.targetChannelIds.map((c) => String(c).trim().toLowerCase()))
+        : null;
+      const channels = (cfg.channels || [])
+        .map((c) => String(c.channel_id || '').trim())
+        .filter((cid) => cid && (!targetSet || targetSet.has(cid.toLowerCase())));
       st.channels = channels;
       st.channelIdx = 0;
       st.channelsScanned = channels.length;
@@ -939,13 +990,15 @@ export class WingoBotDO extends DurableObject {
 
   async finishReplaceTask(token, cfg, task) {
     const st = task.state;
+    const targetIds = st.targetChannelIds && st.targetChannelIds.length ? st.targetChannelIds : null;
     const sess = this.loadAdminSessions();
     sess.editSessions[String(st.userId)] = {
       links: [],
       snapshots: {},
       unique_urls: [],
       last_old: st.oldLink,
-      last_new: st.newLink
+      last_new: st.newLink,
+      targetChannelIds: targetIds
     };
     this.saveAdminSessions(sess);
 
@@ -978,10 +1031,11 @@ export class WingoBotDO extends DurableObject {
       );
     }
 
-    const savedMatches = countSavedConfigMatches(cfg, st.oldLink);
+    const savedMatches = countSavedConfigMatches(cfg, st.oldLink, targetIds);
     const keyboard = [];
     if (savedMatches > 0) {
-      lines.push(`\n📌 Bot ke <b>${savedMatches}</b> saved post(s) (Pre-Post / Auto-Post) me bhi yeh 1st link mila hai.`);
+      const scopeNote = targetIds ? ' (sirf is channel ke saved posts me)' : ' (Pre-Post / Auto-Posts)';
+      lines.push(`\n📌 Bot ke <b>${savedMatches}</b> saved post(s)${scopeNote} me bhi yeh 1st link mila hai.`);
       keyboard.push([{ text: `🔄 Saved Posts (${savedMatches}) me bhi update karein`, callback_data: 'ep_sync_saved' }]);
     }
     keyboard.push([{ text: '✅ Done / Close', callback_data: 'ep_cancel' }]);
@@ -1229,24 +1283,20 @@ export class WingoBotDO extends DurableObject {
     let triggered = [];
     if (lastCron !== minuteKey) {
       this.setState('last_cron_minute', minuteKey);
-      const sessCfg = cfg.session_settings || {};
-      const timesList = sessCfg.session_times || ['11:00', '23:00'];
-      const offsetMins = Number(sessCfg.pre_post_minutes_before ?? 30);
 
-      for (const tStr of timesList) {
-        const cleanT = tStr.trim();
-        const preT = subtractMinutesHHMM(cleanT, offsetMins);
-        if (preT && hhmm === preT) {
-          await this.broadcastPreSession(token, cfg);
-          triggered.push(`prepost_${cleanT}`);
-        }
-        if (hhmm === cleanT) {
-          for (const ch of cfg.channels || []) {
-            if (ch.is_active !== false) {
-              await this.startChannelSession(ch, cfg);
-            }
+      for (const ch of cfg.channels || []) {
+        if (ch.is_active === false) continue;
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        for (const cleanT of eff.sessionTimes) {
+          const preT = subtractMinutesHHMM(cleanT, eff.prePostMinutesBefore);
+          if (preT && hhmm === preT) {
+            await sendCustomPost(token, ch.channel_id, eff.prePost, (c, m, u) => this.recordTrackedPost(c, m, u));
+            triggered.push(`prepost_${ch.channel_id}_${cleanT}`);
           }
-          triggered.push(`session_${cleanT}`);
+          if (hhmm === cleanT) {
+            await this.startChannelSession(ch, cfg);
+            triggered.push(`session_${ch.channel_id}_${cleanT}`);
+          }
         }
       }
 
@@ -1392,7 +1442,7 @@ export class WingoBotDO extends DurableObject {
     await this.saveAndRenderLoadedEditSession(token, chatId, userId, mergedLinks, snapshots);
   }
 
-  async startGlobalLinkReplace(token, chatId, userId, cfg, oldLink, newLink) {
+  async startGlobalLinkReplace(token, chatId, userId, cfg, oldLink, newLink, targetChannelIds = null) {
     const taskId = `replace:${userId}`;
     const existing = this.getTask(taskId);
     if (existing) {
@@ -1400,13 +1450,23 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
+    const scopeIds = targetChannelIds && targetChannelIds.length
+      ? targetChannelIds.map((c) => String(c).trim()).filter(Boolean)
+      : null;
+    let scopeLabel = 'Sabhi Channels';
+    if (scopeIds && scopeIds.length === 1) {
+      const ch = findChannel(cfg.channels, scopeIds[0]);
+      scopeLabel = ch ? `${ch.name} (${ch.channel_id})` : scopeIds[0];
+    }
+
     const statusMsg = await this.replyText(
       token,
       chatId,
-      `🔎 <b>Poora channel scan start ho raha hai...</b>\n` +
+      `🔎 <b>Channel scan start ho raha hai...</b>\n` +
+      `• <b>Scope:</b> ${escapeHtml(scopeLabel)}\n` +
       `• <b>1st (Existing):</b> <code>${escapeHtml(oldLink)}</code>\n` +
       `• <b>2nd (New):</b> <code>${escapeHtml(newLink)}</code>\n\n` +
-      `<i>(Har channel ki #1 se latest post tak check hoga. Rokne ke liye /cancel)</i>`,
+      `<i>(Channel ki #1 se latest post tak check hoga. Rokne ke liye /cancel)</i>`,
       { parse_mode: 'HTML' }
     );
 
@@ -1416,6 +1476,7 @@ export class WingoBotDO extends DurableObject {
       statusMsgId: statusMsg && statusMsg.ok ? statusMsg.result.message_id : null,
       oldLink,
       newLink,
+      targetChannelIds: scopeIds,
       phase: 'init_channels',
       channels: [],
       channelIdx: 0,
@@ -1520,6 +1581,16 @@ export class WingoBotDO extends DurableObject {
     await this.replyText(token, chatId, lines.join('\n'), { parse_mode: 'HTML' });
   }
 
+  describeAutopostTargets(ap, cfg) {
+    const ids = (ap && ap.channels) || [];
+    if (!ids.length) return '🌐 All Active Channels';
+    const names = ids.map((id) => {
+      const ch = findChannel(cfg.channels, id);
+      return ch ? (ch.name || ch.channel_id) : id;
+    });
+    return names.join(', ');
+  }
+
   async renderAutopostList(token, chatId, cfg, editMsgId = null) {
     const autoPosts = cfg.auto_posts || [];
     const lines = ['📆 <b>Auto-Post Manager</b>\n'];
@@ -1532,10 +1603,12 @@ export class WingoBotDO extends DurableObject {
       for (const ap of autoPosts) {
         const status = ap.is_active !== false ? '🟢 ACTIVE' : '🔴 PAUSED';
         const times = (ap.times && ap.times.length) ? ap.times.join(', ') : 'Manual Only';
+        const tgt = escapeHtml(this.describeAutopostTargets(ap, cfg));
         const prev = escapeHtml(postPreviewLabel(ap));
         lines.push(
           `<b>#${ap.id}. ${escapeHtml(ap.name || `Auto-Post #${ap.id}`)}</b> (${status})\n` +
           `• <b>Type:</b> <code>${escapeHtml(ap.type || 'text')}</code> | <b>IST:</b> <code>${escapeHtml(times)}</code>\n` +
+          `• <b>Channels:</b> ${tgt}\n` +
           `• <b>Preview:</b> ${prev}\n`
         );
         keyboard.push([{ text: `⚙️ Manage #${ap.id} (${times})`, callback_data: `ap_manage_${ap.id}` }]);
@@ -1562,6 +1635,7 @@ export class WingoBotDO extends DurableObject {
     const status = ap.is_active !== false ? '🟢 ACTIVE' : '🔴 PAUSED';
     const times = (ap.times && ap.times.length) ? ap.times.join(', ') : 'Manual Only';
     const prev = escapeHtml(postPreviewLabel(ap, 140));
+    const tgt = escapeHtml(this.describeAutopostTargets(ap, cfg));
     const toggleLabel = ap.is_active !== false ? '⏸️ Pause' : '▶️ Resume';
 
     const text =
@@ -1569,6 +1643,7 @@ export class WingoBotDO extends DurableObject {
       `━━━━━━━━━━━━━━━━━━━━━\n` +
       `• <b>Status:</b> ${status}\n` +
       `• <b>Type:</b> <code>${escapeHtml(ap.type || 'text')}</code>\n` +
+      `• <b>Target Channels:</b> ${tgt}\n` +
       `• <b>Daily Times (IST):</b> <code>${escapeHtml(times)}</code>\n` +
       `• <b>Content:</b> ${prev}\n`;
 
@@ -1578,20 +1653,84 @@ export class WingoBotDO extends DurableObject {
         { text: toggleLabel, callback_data: `ap_toggle_${apId}` }
       ],
       [
+        { text: '📢 Target Channels', callback_data: `ap_channels_${apId}` },
+        { text: '⏰ Change Times', callback_data: `ap_edit_time_${apId}` }
+      ],
+      [
         { text: '✏️ Edit Content', callback_data: `ap_edit_content_${apId}` },
         { text: '🔗 Replace Link', callback_data: `ap_edit_link_${apId}` }
       ],
       [
-        { text: '⏰ Change Times', callback_data: `ap_edit_time_${apId}` },
-        { text: '🗑️ Delete', callback_data: `ap_del_${apId}` }
-      ],
-      [{ text: '🔙 Back to Auto-Posts', callback_data: 'ap_list' }]
+        { text: '🗑️ Delete', callback_data: `ap_del_${apId}` },
+        { text: '🔙 Back to Auto-Posts', callback_data: 'ap_list' }
+      ]
     ];
 
     await this.editMsgText(token, chatId, messageId, text, {
       parse_mode: 'HTML',
       reply_markup: { inline_keyboard: keyboard }
     });
+  }
+
+  async renderAutopostChannelPicker(token, chatId, messageId, apId, cfg) {
+    const ap = (cfg.auto_posts || []).find((a) => Number(a.id) === Number(apId));
+    if (!ap) {
+      await this.editMsgText(token, chatId, messageId, '❌ Auto-Post nahi mila.');
+      return;
+    }
+    const channels = cfg.channels || [];
+    const selected = new Set((ap.channels || []).map((c) => String(c).trim().toLowerCase()));
+    const isAll = selected.size === 0;
+
+    const lines = [
+      `📢 <b>Auto-Post #${apId} Target Channels</b>\n`,
+      `<b>Current Target:</b> ${escapeHtml(this.describeAutopostTargets(ap, cfg))}\n`,
+      '<i>Kisi bhi channel par tap karke use ON/OFF karein, ya Sabhi Active Channels select karein:</i>'
+    ];
+    const keyboard = [
+      [{ text: `${isAll ? '✅' : '⬜'} 🌐 All Active Channels`, callback_data: `ap_ch_all_${apId}` }]
+    ];
+    channels.forEach((ch, idx) => {
+      const cid = String(ch.channel_id || '').trim().toLowerCase();
+      const icon = isAll ? '🌐' : (selected.has(cid) ? '✅' : '⬜');
+      const label = `${icon} ${(ch.name || ch.channel_id).slice(0, 26)}`;
+      keyboard.push([{ text: label, callback_data: `ap_ch_tgl_${apId}_${idx}` }]);
+    });
+    keyboard.push([{ text: `🔙 Back to Auto-Post #${apId}`, callback_data: `ap_manage_${apId}` }]);
+
+    await this.editMsgText(token, chatId, messageId, lines.join('\n'), {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  }
+
+  async renderTargetChannelPicker(token, chatId, promptHtml, prefix, cfg, opts = {}) {
+    const {
+      editMsgId = null,
+      includeGlobal = true,
+      globalLabel = '🌐 Sabhi Channels (Global)',
+      globalData = `${prefix}_all`,
+      cancelData = 't_cancel'
+    } = opts;
+    const channels = cfg.channels || [];
+    const keyboard = [];
+    channels.forEach((ch, i) => {
+      const title = (ch.name || ch.channel_id || `Channel ${i + 1}`).slice(0, 28);
+      keyboard.push([{ text: `📢 ${title}`, callback_data: `${prefix}_c_${i}` }]);
+    });
+    if (includeGlobal) {
+      keyboard.push([{ text: globalLabel, callback_data: globalData }]);
+    }
+    if (cancelData) {
+      keyboard.push([{ text: '❌ Cancel', callback_data: cancelData }]);
+    }
+
+    const markup = { inline_keyboard: keyboard };
+    if (editMsgId) {
+      await this.editMsgText(token, chatId, editMsgId, promptHtml, { parse_mode: 'HTML', reply_markup: markup });
+    } else {
+      await this.replyText(token, chatId, promptHtml, { parse_mode: 'HTML', reply_markup: markup });
+    }
   }
 
   async renderChannelsList(token, chatId, cfg, editMsgId = null) {
@@ -1601,67 +1740,77 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
-    const lines = ['📋 **Configured Channels List:**\n'];
+    const lines = ['📋 <b>Configured Channels List</b> <i>(Har channel alag-alag customize hota hai)</i>:\n'];
     const keyboard = [];
     channels.forEach((ch, i) => {
       const status = ch.is_active !== false ? '🟢 ACTIVE' : '🔴 PAUSED';
-      const wr = ch.win_rate !== undefined && ch.win_rate !== null
-        ? `${(Number(ch.win_rate) * 100).toFixed(0)}%`
-        : '80% (Global)';
       const eff = getEffectiveChannelSettings(ch, cfg);
-      const rMode = eff.randomRoundMode ? '🎲 Random 3-Digit' : '🎯 Manual';
+      const wr = `${(eff.winRate * 100).toFixed(0)}%${eff.hasCustomWinRate ? ' (Custom)' : ' (Global)'}`;
+      const rMode = eff.randomRoundMode ? '🎲 Random' : '🎯 Manual';
+      const tStr = eff.sessionTimes.length ? eff.sessionTimes.join(', ') : 'Manual Only';
+      const customTags = [];
+      if (eff.hasCustomPrePost) customTags.push('Pre');
+      if (eff.hasCustomPostPost) customTags.push('End');
+      if (eff.hasCustomWinSticker || eff.hasCustomLossSticker) customTags.push('Stickers');
+      if (eff.hasCustomTimes) customTags.push('Times');
+      const customNote = customTags.length ? `✅ Custom: ${customTags.join(', ')}` : '🌐 Global Posts/Stickers';
+
       lines.push(
-        `**${i + 1}. ${ch.name || 'Channel'}**\n` +
-        `• ID: \`${ch.channel_id}\` | Status: ${status}\n` +
-        `• Game: \`${ch.game_title || 'WINGO 30 SEC'}\`\n` +
-        `• Current Round: \`${ch.current_round ?? 559}\` (${rMode})\n` +
-        `• Win Rate: \`${wr}\`\n`
+        `<b>${i + 1}. ${escapeHtml(ch.name || 'Channel')}</b>\n` +
+        `• <b>ID:</b> <code>${escapeHtml(ch.channel_id)}</code> | ${status}\n` +
+        `• <b>Game:</b> <code>${escapeHtml(ch.game_title || 'WINGO 30 SEC')}</code> | <b>Round:</b> <code>${ch.current_round ?? 559}</code> (${rMode})\n` +
+        `• <b>Win Rate:</b> <code>${wr}</code> | <b>Times:</b> <code>${escapeHtml(tStr)}</code>\n` +
+        `• <b>Profile:</b> ${escapeHtml(customNote)}\n`
       );
-      keyboard.push([{ text: `⚙️ Customize: ${(ch.name || 'Channel').slice(0, 18)}`, callback_data: `manage_ch_${i}` }]);
+      keyboard.push([{ text: `⚙️ Customize: ${(ch.name || 'Channel').slice(0, 22)}`, callback_data: `manage_ch_${i}` }]);
     });
     keyboard.push([{ text: '➕ Add New Channel', callback_data: 'btn_help_addchannel' }]);
     const markup = { inline_keyboard: keyboard };
 
     if (editMsgId) {
-      await this.editMsgText(token, chatId, editMsgId, lines.join('\n'), { parse_mode: 'Markdown', reply_markup: markup });
+      await this.editMsgText(token, chatId, editMsgId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: markup });
     } else {
-      await this.replyText(token, chatId, lines.join('\n'), { parse_mode: 'Markdown', reply_markup: markup });
+      await this.replyText(token, chatId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: markup });
     }
   }
 
   async renderChannelMenu(token, chatId, messageId, chIdx, cfg) {
     const channels = cfg.channels || [];
-    if (chIdx >= channels.length) {
+    if (chIdx < 0 || chIdx >= channels.length) {
       await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
       return;
     }
     const ch = channels[chIdx];
     const status = ch.is_active !== false ? '🟢 ACTIVE' : '🔴 PAUSED';
     const eff = getEffectiveChannelSettings(ch, cfg);
-    const wr = ch.win_rate !== undefined && ch.win_rate !== null
-      ? `${(Number(ch.win_rate) * 100).toFixed(0)}%`
-      : '80% (Global Default)';
-    const rndModeStr = ch.random_round_mode !== undefined && ch.random_round_mode !== null
-      ? (ch.random_round_mode ? '🎲 Random 3-Digit ON (Custom)' : '🎯 Manual /setround (Custom)')
+    const wr = `${(eff.winRate * 100).toFixed(0)}%${eff.hasCustomWinRate ? ' (Custom)' : ' (Global)'}`;
+    const rndModeStr = eff.hasCustomRandom
+      ? (eff.randomRoundMode ? '🎲 Random 3-Digit ON (Custom)' : '🎯 Manual /setround (Custom)')
       : (eff.randomRoundMode ? '🎲 Random 3-Digit ON (Global)' : '🎯 Manual /setround (Global)');
-    const customPre = ch.pre_post ? '✅ Custom Set' : '🌐 Global Default';
-    const customEnd = ch.post_post ? '✅ Custom Set' : '🌐 Global Default';
-    const customStk = ch.stickers ? '✅ Custom Set' : '🌐 Global Default';
+    const timesStr = eff.sessionTimes.length ? eff.sessionTimes.join(', ') : 'Manual Only (Off)';
+    const timesBadge = eff.hasCustomTimes ? '(Custom)' : '(Global)';
+    const roundsBadge = eff.hasCustomRounds || eff.hasCustomWait ? '(Custom)' : '(Global)';
+    const customPre = eff.hasCustomPrePost ? '✅ Custom (Only this channel)' : '🌐 Global Default';
+    const customEnd = eff.hasCustomPostPost ? '✅ Custom (Only this channel)' : '🌐 Global Default';
+    const customWinStk = eff.hasCustomWinSticker ? '✅ Custom' : '🌐 Global';
+    const customLossStk = eff.hasCustomLossSticker ? '✅ Custom' : '🌐 Global';
 
     const text =
-      `⚙️ **Channel Settings:** \`${ch.name}\`\n` +
+      `⚙️ <b>Channel Settings:</b> ${escapeHtml(ch.name || 'Channel')}\n` +
       `━━━━━━━━━━━━━━━━━━━━━\n` +
-      `• **Channel ID:** \`${ch.channel_id}\`\n` +
-      `• **Status:** ${status}\n` +
-      `• **Game Title:** \`${ch.game_title || 'WINGO 30 SEC'}\`\n` +
-      `• **Current Round:** \`${ch.current_round ?? 559}\`\n` +
-      `• **Round Mode:** ${rndModeStr}\n` +
-      `• **Win Rate:** \`${wr}\`\n` +
-      `• **Pre-Post (30m):** ${customPre}\n` +
-      `• **End-Post:** ${customEnd}\n` +
-      `• **Stickers:** ${customStk}\n` +
+      `• <b>Channel ID:</b> <code>${escapeHtml(ch.channel_id)}</code>\n` +
+      `• <b>Status:</b> ${status}\n` +
+      `• <b>Game Title:</b> <code>${escapeHtml(ch.game_title || 'WINGO 30 SEC')}</code>\n` +
+      `• <b>Current Round:</b> <code>${ch.current_round ?? 559}</code>\n` +
+      `• <b>Round Mode:</b> ${rndModeStr}\n` +
+      `• <b>Win Rate:</b> <code>${wr}</code>\n` +
+      `• <b>Session:</b> <code>${eff.roundsCount} rounds, ${eff.roundWait}s wait</code> ${roundsBadge} | <code>${escapeHtml(eff.patternMode)}</code>\n` +
+      `• <b>Times (IST):</b> <code>${escapeHtml(timesStr)}</code> ${timesBadge}\n` +
+      `• <b>Pre-Post (${eff.prePostMinutesBefore}m):</b> ${customPre}\n` +
+      `• <b>End-Post:</b> ${customEnd}\n` +
+      `• <b>Stickers:</b> WIN ${customWinStk} | LOSS ${customLossStk}\n` +
       `━━━━━━━━━━━━━━━━━━━━━\n` +
-      `👇 *Neeche button se is channel ko customize karein:*`;
+      `<i>👇 Yahan kiya gaya har badlav SIRF isi channel par lagu hoga:</i>`;
 
     const toggleText = ch.is_active !== false ? '⏸️ Pause Channel' : '▶️ Resume Channel';
     const rndBtnText = eff.randomRoundMode ? '🎲 Random 3-Digit: ON' : '🎯 Random 3-Digit: OFF';
@@ -1671,71 +1820,269 @@ export class WingoBotDO extends DurableObject {
         { text: rndBtnText, callback_data: `ch_action_random_${chIdx}` }
       ],
       [
-        { text: '🎲 Set Win Rate', callback_data: `ch_action_winrate_${chIdx}` },
+        { text: '🎲 Win Rate', callback_data: `ch_action_winrate_${chIdx}` },
         { text: '🎮 Game Title', callback_data: `ch_action_game_${chIdx}` }
+      ],
+      [
+        { text: '📢 Custom Pre-Post', callback_data: `ch_action_pre_${chIdx}` },
+        { text: '🏁 Custom End-Post', callback_data: `ch_action_post_${chIdx}` }
+      ],
+      [
+        { text: '💚 WIN Sticker', callback_data: `ch_action_stkw_${chIdx}` },
+        { text: '❤️ LOSS Sticker', callback_data: `ch_action_stkl_${chIdx}` }
+      ],
+      [
+        { text: '⏰ Session Times', callback_data: `ch_action_times_${chIdx}` },
+        { text: '🎛️ Rounds & Pattern', callback_data: `ch_action_adv_${chIdx}` }
+      ],
+      [
+        { text: '🔗 Replace Link (This Ch)', callback_data: `ch_action_repl_${chIdx}` },
+        { text: '👀 Preview Channel', callback_data: `ch_action_prev_${chIdx}` }
       ],
       [
         { text: '🚀 Run Session Now', callback_data: `ch_action_run_${chIdx}` },
         { text: toggleText, callback_data: `ch_action_toggle_${chIdx}` }
       ],
       [
+        { text: '🗑️ Remove Channel', callback_data: `ch_action_del_${chIdx}` },
         { text: '🔙 Back to Channels', callback_data: 'btn_list_channels' }
       ]
     ];
 
-    await this.editMsgText(token, chatId, messageId, text, {
-      parse_mode: 'Markdown',
-      reply_markup: { inline_keyboard: keyboard }
-    });
+    const opts = { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } };
+    if (messageId) {
+      await this.editMsgText(token, chatId, messageId, text, opts);
+    } else {
+      await this.replyText(token, chatId, text, opts);
+    }
+  }
+
+  async renderChannelPrePostMenu(token, chatId, messageId, chIdx, cfg) {
+    const ch = (cfg.channels || [])[chIdx];
+    if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    const prev = escapeHtml(postPreviewLabel(eff.prePost, 160));
+    const text =
+      `📢 <b>Pre-Post Settings:</b> ${escapeHtml(ch.name || ch.channel_id)}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>Mode:</b> ${eff.hasCustomPrePost ? '✅ Custom (Channel-Only)' : '🌐 Global Default'}\n` +
+      `• <b>Type:</b> <code>${escapeHtml((eff.prePost && eff.prePost.type) || 'text')}</code>\n` +
+      `• <b>Preview:</b> ${prev}\n`;
+    const keyboard = [
+      [{ text: '✏️ Set Custom Pre-Post (Text/Photo/Forward)', callback_data: `ch_pre_set_${chIdx}` }],
+      [
+        { text: '👀 Preview', callback_data: `ch_pre_prev_${chIdx}` },
+        { text: '📤 Send Now (This Ch)', callback_data: `ch_pre_send_${chIdx}` }
+      ]
+    ];
+    if (eff.hasCustomPrePost) {
+      keyboard.push([{ text: '🌐 Reset to Global Default', callback_data: `ch_pre_rst_${chIdx}` }]);
+    }
+    keyboard.push([{ text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }]);
+    await this.editMsgText(token, chatId, messageId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+
+  async renderChannelPostPostMenu(token, chatId, messageId, chIdx, cfg) {
+    const ch = (cfg.channels || [])[chIdx];
+    if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    const prev = escapeHtml(postPreviewLabel(eff.postPost, 160));
+    const text =
+      `🏁 <b>End-Post Settings:</b> ${escapeHtml(ch.name || ch.channel_id)}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>Mode:</b> ${eff.hasCustomPostPost ? '✅ Custom (Channel-Only)' : '🌐 Global Default'}\n` +
+      `• <b>Type:</b> <code>${escapeHtml((eff.postPost && eff.postPost.type) || 'text')}</code>\n` +
+      `• <b>Preview:</b> ${prev}\n`;
+    const keyboard = [
+      [{ text: '✏️ Set Custom End-Post (Text/Photo/Sticker)', callback_data: `ch_end_set_${chIdx}` }],
+      [
+        { text: '👀 Preview', callback_data: `ch_end_prev_${chIdx}` },
+        { text: '📤 Send Now (This Ch)', callback_data: `ch_end_send_${chIdx}` }
+      ]
+    ];
+    if (eff.hasCustomPostPost) {
+      keyboard.push([{ text: '🌐 Reset to Global Default', callback_data: `ch_end_rst_${chIdx}` }]);
+    }
+    keyboard.push([{ text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }]);
+    await this.editMsgText(token, chatId, messageId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+
+  async renderChannelStickerMenu(token, chatId, messageId, chIdx, kind, cfg) {
+    const ch = (cfg.channels || [])[chIdx];
+    if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    const isWin = kind === 'win';
+    const isCustom = isWin ? eff.hasCustomWinSticker : eff.hasCustomLossSticker;
+    const text =
+      `${isWin ? '💚 WIN' : '❤️ LOSS'} <b>Sticker Settings:</b> ${escapeHtml(ch.name || ch.channel_id)}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>Mode:</b> ${isCustom ? '✅ Custom (Channel-Only)' : '🌐 Global Default'}\n`;
+    const pfx = isWin ? 'ch_stkw' : 'ch_stkl';
+    const keyboard = [
+      [{ text: `✏️ Set Custom ${isWin ? 'WIN' : 'LOSS'} Sticker`, callback_data: `${pfx}_set_${chIdx}` }],
+      [{ text: '👀 Preview Sticker', callback_data: `${pfx}_prev_${chIdx}` }]
+    ];
+    if (isCustom) {
+      keyboard.push([{ text: '🌐 Reset to Global Default', callback_data: `${pfx}_rst_${chIdx}` }]);
+    }
+    keyboard.push([{ text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }]);
+    await this.editMsgText(token, chatId, messageId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+
+  async renderChannelTimesMenu(token, chatId, messageId, chIdx, cfg) {
+    const ch = (cfg.channels || [])[chIdx];
+    if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    const timesStr = eff.sessionTimes.length ? eff.sessionTimes.join(', ') : 'Manual Only (Auto Schedule OFF)';
+    const text =
+      `⏰ <b>Session Times Settings:</b> ${escapeHtml(ch.name || ch.channel_id)}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>Mode:</b> ${eff.hasCustomTimes ? '✅ Custom (Channel-Only)' : '🌐 Global Default'}\n` +
+      `• <b>Daily Times (IST):</b> <code>${escapeHtml(timesStr)}</code>\n` +
+      `• <b>Pre-Post Offset:</b> <code>${eff.prePostMinutesBefore} min pehle</code> ${eff.hasCustomOffset ? '(Custom)' : '(Global)'}\n`;
+    const keyboard = [
+      [
+        { text: '⏰ Set Custom Times', callback_data: `ch_tm_set_${chIdx}` },
+        { text: '⏱️ Pre-Post Offset', callback_data: `ch_off_set_${chIdx}` }
+      ],
+      [{ text: '🔕 Manual Only (Auto Schedule OFF)', callback_data: `ch_tm_off_${chIdx}` }]
+    ];
+    if (eff.hasCustomTimes || eff.hasCustomOffset) {
+      keyboard.push([{ text: '🌐 Reset to Global Default', callback_data: `ch_tm_rst_${chIdx}` }]);
+    }
+    keyboard.push([{ text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }]);
+    await this.editMsgText(token, chatId, messageId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+
+  async renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg) {
+    const ch = (cfg.channels || [])[chIdx];
+    if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    const text =
+      `🎛️ <b>Rounds &amp; Pattern Settings:</b> ${escapeHtml(ch.name || ch.channel_id)}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>Channel Name:</b> ${escapeHtml(ch.name || 'Channel')}\n` +
+      `• <b>Rounds Per Session:</b> <code>${eff.roundsCount}</code> ${eff.hasCustomRounds ? '(Custom)' : '(Global)'}\n` +
+      `• <b>Round Wait Timer:</b> <code>${eff.roundWait}s</code> ${eff.hasCustomWait ? '(Custom)' : '(Global)'}\n` +
+      `• <b>Pattern Mode:</b> <code>${escapeHtml(eff.patternMode)}</code>\n`;
+    const keyboard = [
+      [3, 5, 6, 8, 10].map((n) => ({
+        text: `${eff.roundsCount === n ? '• ' : ''}${n} Rnd`,
+        callback_data: `ch_rnds_${chIdx}_${n}`
+      })),
+      [
+        { text: '✏️ Custom Rounds', callback_data: `ch_rnds_cust_${chIdx}` },
+        { text: '🌐 Rounds: Global', callback_data: `ch_rnds_gl_${chIdx}` }
+      ],
+      [15, 30, 45, 60].map((s) => ({
+        text: `${eff.roundWait === s ? '• ' : ''}${s}s`,
+        callback_data: `ch_wait_${chIdx}_${s}`
+      })).concat([{ text: '🌐 Wait: Global', callback_data: `ch_wait_gl_${chIdx}` }]),
+      ['smart', 'dragon', 'alternate', 'double'].map((m) => ({
+        text: `${eff.patternMode === m ? '✅ ' : ''}${m}`,
+        callback_data: `ch_pat_${chIdx}_${m}`
+      })),
+      [
+        { text: '📝 Rename Channel', callback_data: `ch_name_${chIdx}` },
+        { text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }
+      ]
+    ];
+    await this.editMsgText(token, chatId, messageId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+
+  async sendChannelPreview(token, chatId, ch, cfg) {
+    const eff = getEffectiveChannelSettings(ch, cfg);
+    await this.replyText(
+      token,
+      chatId,
+      `👀 <b>Channel Preview: ${escapeHtml(ch.name || ch.channel_id)}</b>\n` +
+      `• Game: <code>${escapeHtml(ch.game_title || 'WINGO 30 SEC')}</code> | Rounds: <code>${eff.roundsCount}</code> | Win Rate: <code>${(eff.winRate * 100).toFixed(0)}%</code>\n` +
+      `• Times (IST): <code>${escapeHtml(eff.sessionTimes.join(', ') || 'Manual Only')}</code>`,
+      { parse_mode: 'HTML' }
+    );
+    await this.replyText(
+      token,
+      chatId,
+      `🔍 <b>1. Pre-Session Post (${eff.hasCustomPrePost ? 'Custom' : 'Global'}):</b>`,
+      { parse_mode: 'HTML' }
+    );
+    await sendCustomPost(token, chatId, eff.prePost);
+
+    await this.replyText(
+      token,
+      chatId,
+      `🔍 <b>2. End-Session Post (${eff.hasCustomPostPost ? 'Custom' : 'Global'}):</b>`,
+      { parse_mode: 'HTML' }
+    );
+    await sendCustomPost(token, chatId, eff.postPost);
+
+    await this.replyText(
+      token,
+      chatId,
+      `🔍 <b>3. WIN Sticker (${eff.hasCustomWinSticker ? 'Custom' : 'Global'}):</b>`,
+      { parse_mode: 'HTML' }
+    );
+    if (eff.stickers.win_sticker_id) {
+      const r = await tgCall(token, 'sendSticker', { chat_id: chatId, sticker: eff.stickers.win_sticker_id });
+      if (!r.ok) await this.replyText(token, chatId, '⚠️ Win sticker ID invalid hai.');
+    }
+
+    await this.replyText(
+      token,
+      chatId,
+      `🔍 <b>4. LOSS Sticker (${eff.hasCustomLossSticker ? 'Custom' : 'Global'}):</b>`,
+      { parse_mode: 'HTML' }
+    );
+    if (eff.stickers.loss_sticker_id) {
+      const r = await tgCall(token, 'sendSticker', { chat_id: chatId, sticker: eff.stickers.loss_sticker_id });
+      if (!r.ok) await this.replyText(token, chatId, '⚠️ Loss sticker ID invalid hai.');
+    }
   }
 
   async sendStatusMessage(token, chatId, cfg) {
     const nowTs = Date.now();
     const randomGlobal = getGlobalRandomRoundMode(cfg);
     const lines = [
-      '🤖 **WINGO Prediction Bot Live Status**\n',
-      `🕒 **Bot Server Time (IST):** \`${formatIstPretty(nowTs, true)}\``,
-      '🟢 **Status:** ONLINE & ACTIVE (Cloudflare 24/7)',
-      `🎲 **Round Mode:** ${randomGlobal ? '`Random 3-Digit ON` (100–994, 6 rounds +1)' : '`Manual (/setround)`'}\n`
+      '🤖 <b>WINGO Prediction Bot Live Status</b>\n',
+      `🕒 <b>Bot Server Time (IST):</b> <code>${escapeHtml(formatIstPretty(nowTs, true))}</code>`,
+      '🟢 <b>Status:</b> ONLINE &amp; ACTIVE (Cloudflare 24/7)',
+      `🎲 <b>Global Round Mode:</b> ${randomGlobal ? '<code>Random 3-Digit ON</code> (100–994, 6 rounds +1)' : '<code>Manual (/setround)</code>'}\n`
     ];
 
     const activeCh = (cfg.channels || []).filter((c) => c.is_active !== false);
-    lines.push(`📢 **Active Channels (${activeCh.length}):**`);
-    for (const c of activeCh) {
-      lines.push(`• \`${c.name}\` (\`${c.channel_id}\`) | Round: \`${c.current_round}\``);
-    }
-
-    lines.push('\n⏰ **Daily Scheduled Sessions:**');
-    const sessCfg = cfg.session_settings || {};
-    const sessTimes = sessCfg.session_times || ['11:00', '23:00'];
-    const offsetMins = Number(sessCfg.pre_post_minutes_before ?? 30);
-    for (const t of sessTimes) {
-      lines.push(`• 🎯 Session: \`${formatTime12h(t)}\` (Pre-post: ${offsetMins} min pehle)`);
-    }
-
+    lines.push(`📢 <b>Active Channels (${activeCh.length}):</b>`);
     const triggers = [];
-    for (const t of sessTimes) {
-      const pre = subtractMinutesHHMM(t, offsetMins);
-      if (pre) {
-        const tsPre = nextOccurrenceIstTs(pre, nowTs);
-        if (tsPre) triggers.push({ name: `daily_prepost_${t.replace(':', '_')}`, ts: tsPre });
+    for (const c of activeCh) {
+      const eff = getEffectiveChannelSettings(c, cfg);
+      const tStr = eff.sessionTimes.length ? eff.sessionTimes.join(', ') : 'Manual';
+      lines.push(
+        `• <b>${escapeHtml(c.name)}</b> (<code>${escapeHtml(c.channel_id)}</code>)\n` +
+        `  Game: <code>${escapeHtml(c.game_title || 'WINGO 30 SEC')}</code> | Round: <code>${c.current_round}</code> | Win: <code>${(eff.winRate * 100).toFixed(0)}%</code> | Times: <code>${escapeHtml(tStr)}</code>`
+      );
+      for (const t of eff.sessionTimes) {
+        const pre = subtractMinutesHHMM(t, eff.prePostMinutesBefore);
+        if (pre) {
+          const tsPre = nextOccurrenceIstTs(pre, nowTs);
+          if (tsPre) triggers.push({ name: `Pre [${c.name}] ${t}`, ts: tsPre });
+        }
+        const tsSess = nextOccurrenceIstTs(t, nowTs);
+        if (tsSess) triggers.push({ name: `Session [${c.name}] ${t}`, ts: tsSess });
       }
-      const tsSess = nextOccurrenceIstTs(t, nowTs);
-      if (tsSess) triggers.push({ name: `daily_session_${t.replace(':', '_')}`, ts: tsSess });
     }
+
     for (const ap of cfg.auto_posts || []) {
       if (ap.is_active === false) continue;
       for (const t of ap.times || []) {
         const tsAp = nextOccurrenceIstTs(t, nowTs);
-        if (tsAp) triggers.push({ name: `autopost_${ap.id}_${t.replace(':', '_')}`, ts: tsAp });
+        if (tsAp) triggers.push({ name: `AutoPost #${ap.id} (${t})`, ts: tsAp });
       }
     }
     triggers.sort((a, b) => a.ts - b.ts);
 
-    lines.push('\n⏳ **Next Scheduled Triggers:**');
+    lines.push('\n⏳ <b>Next Scheduled Triggers:</b>');
     if (triggers.length) {
-      for (const tr of triggers.slice(0, 6)) {
-        lines.push(`• \`${tr.name}\`: **${formatIstPretty(tr.ts, false)}**`);
+      for (const tr of triggers.slice(0, 8)) {
+        lines.push(`• <code>${escapeHtml(tr.name)}</code>: <b>${escapeHtml(formatIstPretty(tr.ts, false))}</b>`);
       }
     } else {
       lines.push('• No jobs currently scheduled.');
@@ -1744,41 +2091,44 @@ export class WingoBotDO extends DurableObject {
     const stk = cfg.stickers || {};
     const winStk = stk.win_sticker_id ? '✅ Custom Set' : '⚠️ Default';
     const lossStk = stk.loss_sticker_id ? '✅ Custom Set' : '⚠️ Default';
-    lines.push(`\n🎨 **Stickers:** WIN: ${winStk} | LOSS: ${lossStk}`);
+    lines.push(`\n🎨 <b>Global Default Stickers:</b> WIN: ${winStk} | LOSS: ${lossStk}`);
 
     await this.replyText(token, chatId, lines.join('\n'), {
-      parse_mode: 'Markdown',
+      parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [[
           { text: '🚀 Start Session Now', callback_data: 'btn_start_session' },
+          { text: '📋 Channels Settings', callback_data: 'btn_list_channels' }
+        ], [
           { text: '🔄 Refresh Status', callback_data: 'btn_status' }
         ]]
       }
     });
   }
 
-  async sendPreviewMessage(token, chatId, cfg) {
-    await this.replyText(token, chatId, '🔍 **1. Pre-Session Post (30 Min Pehle Jayega):**', { parse_mode: 'Markdown' });
+  async sendPreviewMessage(token, chatId, cfg, chIdx = null) {
+    if (chIdx !== null && cfg.channels && cfg.channels[chIdx]) {
+      await this.sendChannelPreview(token, chatId, cfg.channels[chIdx], cfg);
+      return;
+    }
+
+    await this.replyText(token, chatId, '🔍 <b>1. Global Pre-Session Post (30 Min Pehle):</b>', { parse_mode: 'HTML' });
     await sendCustomPost(token, chatId, cfg.pre_post);
 
-    await this.replyText(token, chatId, '🔍 **2. Post-Session Post (Session Khatam Hone Ke Baad Jayega):**', { parse_mode: 'Markdown' });
+    await this.replyText(token, chatId, '🔍 <b>2. Global End-Session Post (Session Ke Baad):</b>', { parse_mode: 'HTML' });
     await sendCustomPost(token, chatId, cfg.post_post);
 
     const stk = cfg.stickers || {};
-    await this.replyText(token, chatId, '🔍 **3. WIN Sticker (80% Chance):**', { parse_mode: 'Markdown' });
+    await this.replyText(token, chatId, '🔍 <b>3. Global WIN Sticker:</b>', { parse_mode: 'HTML' });
     if (stk.win_sticker_id) {
       const r = await tgCall(token, 'sendSticker', { chat_id: chatId, sticker: stk.win_sticker_id });
       if (!r.ok) await this.replyText(token, chatId, '⚠️ Win sticker ID invalid hai.');
-    } else {
-      await this.replyText(token, chatId, '*(Default text fallback set hai, abhi sticker save nahi kiya)*', { parse_mode: 'Markdown' });
     }
 
-    await this.replyText(token, chatId, '🔍 **4. LOSS Sticker (20% Chance):**', { parse_mode: 'Markdown' });
+    await this.replyText(token, chatId, '🔍 <b>4. Global LOSS Sticker:</b>', { parse_mode: 'HTML' });
     if (stk.loss_sticker_id) {
       const r = await tgCall(token, 'sendSticker', { chat_id: chatId, sticker: stk.loss_sticker_id });
       if (!r.ok) await this.replyText(token, chatId, '⚠️ Loss sticker ID invalid hai.');
-    } else {
-      await this.replyText(token, chatId, '*(Default text fallback set hai, abhi sticker save nahi kiya)*', { parse_mode: 'Markdown' });
     }
   }
 
@@ -1790,6 +2140,84 @@ export class WingoBotDO extends DurableObject {
       '<i>(Tips: Aap ek saath dono links 2 lines par bhi bhej sakte hain, ' +
       'ya kisi specific post ke liye <code>https://t.me/channel/123</code> link bhi bhej sakte hain. Cancel: /cancel)</i>'
     );
+  }
+
+  findChannelIdx(cfg, channelId) {
+    const target = String(channelId || '').trim().toLowerCase();
+    return (cfg.channels || []).findIndex((ch) => String(ch.channel_id || '').trim().toLowerCase() === target);
+  }
+
+  getWaitingChannel(cfg, sess, userId) {
+    const ctx = (sess.waitingContext || {})[String(userId)] || {};
+    const cid = ctx.channel_id;
+    const idx = this.findChannelIdx(cfg, cid);
+    return { ch: idx >= 0 ? cfg.channels[idx] : null, idx, cid };
+  }
+
+  clearUserStates(sess, userId) {
+    const uid = String(userId);
+    delete sess.waitingState[uid];
+    if (sess.waitingContext) delete sess.waitingContext[uid];
+    if (sess.pendingTarget) delete sess.pendingTarget[uid];
+    delete sess.autopostDraft[uid];
+    delete sess.editSessions[uid];
+  }
+
+  async finalizeAutopostCreate(token, chatId, cfg, sess, userId, draft, targetChannels = []) {
+    const nextId = Math.max(0, ...(cfg.auto_posts || []).map((a) => Number(a.id || 0))) + 1;
+    const cleanTargets = (targetChannels || []).map((c) => String(c).trim()).filter(Boolean);
+    const apItem = {
+      id: nextId,
+      name: `Auto-Post #${nextId}`,
+      ...draft.post_data,
+      times: draft.times || [],
+      channels: cleanTargets,
+      is_active: true
+    };
+    cfg.auto_posts.push(apItem);
+    this.saveConfig(cfg);
+    delete sess.waitingState[String(userId)];
+    delete sess.autopostDraft[String(userId)];
+    if (sess.waitingContext) delete sess.waitingContext[String(userId)];
+    if (sess.pendingTarget) delete sess.pendingTarget[String(userId)];
+    this.saveAdminSessions(sess);
+
+    const tLbl = apItem.times.length ? apItem.times.join(', ') : 'Manual Only';
+    const tgtLbl = this.describeAutopostTargets(apItem, cfg);
+    await this.replyText(
+      token,
+      chatId,
+      `✅ Auto-Post <b>#${nextId}</b> save ho gaya!\n` +
+      `• <b>Target:</b> ${escapeHtml(tgtLbl)}\n` +
+      `• <b>Schedule (IST):</b> <code>${escapeHtml(tLbl)}</code> 🚀`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: `⚙️ Manage #${nextId}`, callback_data: `ap_manage_${nextId}` }]] }
+      }
+    );
+  }
+
+  async initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, oldLink, newLink, targetChannelIds = null) {
+    if (targetChannelIds && targetChannelIds.length) {
+      await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldLink, newLink, targetChannelIds);
+      return;
+    }
+    if ((cfg.channels || []).length >= 2) {
+      sess.pendingTarget[String(userId)] = { type: 'replace', oldLink, newLink };
+      this.saveAdminSessions(sess);
+      await this.renderTargetChannelPicker(
+        token,
+        chatId,
+        `🔗 <b>Kis channel me link replace karna hai?</b>\n` +
+        `• <b>1st (Old):</b> <code>${escapeHtml(oldLink)}</code>\n` +
+        `• <b>2nd (New):</b> <code>${escapeHtml(newLink)}</code>`,
+        't_repl',
+        cfg,
+        { globalLabel: '🌐 Sabhi Channels Me Replace Karein' }
+      );
+      return;
+    }
+    await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldLink, newLink, null);
   }
 
   async handleCommand(token, msg, cmdName, rawArgs, cfg) {
@@ -1831,16 +2259,73 @@ export class WingoBotDO extends DurableObject {
         await this.replyText(
           token,
           chatId,
-          '⚠️ Format: `/settimes <HH:MM> <HH:MM> ...`\n\n' +
-          'Example: `/settimes 11:00 16:00 23:00`\n' +
-          '*(24-hour format me dalein: 11:00 = 11 AM, 16:00 = 4 PM, 23:00 = 11 PM)*',
+          '⚠️ Format:\n' +
+          '• `/settimes 11:00 16:00 23:00` (Channel choose karne ka option milega)\n' +
+          '• `/settimes <channel_id> 11:00 23:00` (Sirf us channel ke liye)\n' +
+          '• `/settimes <channel_id> global` (Global timing par reset)',
           { parse_mode: 'Markdown' }
         );
         return;
       }
+
+      const targetCh = findChannel(cfg.channels, args[0]);
+      if (targetCh) {
+        if (args.length < 2) {
+          sess.waitingState[String(userId)] = 'waiting_ch_times';
+          sess.waitingContext[String(userId)] = { channel_id: targetCh.channel_id };
+          this.saveAdminSessions(sess);
+          await this.replyText(
+            token,
+            chatId,
+            `⏰ <b>${escapeHtml(targetCh.name)}</b> ke liye daily IST timings bhejein (e.g. <code>11:00 16:00 23:00</code>), <code>off</code> (manual only), ya <code>global</code>:`,
+            { parse_mode: 'HTML' }
+          );
+          return;
+        }
+        const sub = args[1].toLowerCase();
+        if (sub === 'global' || sub === 'reset' || sub === 'auto') {
+          delete targetCh.session_times;
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `🌐 Channel \`${targetCh.name}\` ab Global timings use karega.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        if (sub === 'off' || sub === 'manual' || sub === 'none') {
+          targetCh.session_times = [];
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `🔕 Channel \`${targetCh.name}\` ka auto-schedule OFF (Manual Only) kar diya gaya.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        const { times, error } = parseTimesTokens(args.slice(1));
+        if (error) {
+          await this.replyText(token, chatId, error, { parse_mode: 'Markdown' });
+          return;
+        }
+        targetCh.session_times = times;
+        this.saveConfig(cfg);
+        await this.replyText(
+          token,
+          chatId,
+          `✅ Sirf **${targetCh.name}** ke Session Timings update ho gaye: \`${times.join(', ')}\` (IST)`,
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
+
       const { times, error } = parseTimesTokens(args);
       if (error) {
         await this.replyText(token, chatId, error, { parse_mode: 'Markdown' });
+        return;
+      }
+      if ((cfg.channels || []).length >= 2) {
+        sess.pendingTarget[String(userId)] = { type: 'times', times };
+        this.saveAdminSessions(sess);
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          `⏰ <b>Session Timings:</b> <code>${escapeHtml(times.join(', '))}</code> (IST)\n\n<b>Yeh timing kis channel par lagani hai?</b>`,
+          't_tm',
+          cfg
+        );
         return;
       }
       cfg.session_settings = cfg.session_settings || {};
@@ -1849,10 +2334,7 @@ export class WingoBotDO extends DurableObject {
       await this.replyText(
         token,
         chatId,
-        `✅ **Daily Session Timings update ho gayi hain!**\n\n` +
-        `⏰ **New Times:** \`${times.join(', ')}\` (IST)\n` +
-        `📢 Har session se **30 minutes pehle** automatically announcement post channel me jayega.\n\n` +
-        `Check karne ke liye \`/status\` command dalein.`,
+        `✅ **Daily Session Timings update ho gayi hain!**\n\n⏰ **New Times:** \`${times.join(', ')}\` (IST)\n\nCheck karne ke liye \`/status\` dalein.`,
         { parse_mode: 'Markdown' }
       );
       return;
@@ -1861,112 +2343,214 @@ export class WingoBotDO extends DurableObject {
     if (cmdName === 'help') {
       const helpText =
         '📖 **Admin Commands Guide**\n\n' +
-        '1️⃣ **Auto-Posts & Link Replacement:**\n' +
-        '• `/autopost` - Custom Auto-Posts add, schedule (IST), edit, ya send karein\n' +
-        '• `/replacelink` ya `/editpost` - 1st link jis-jis post me ho sabko 2nd link se badlein\n' +
-        '• `/editposts [t.me links...]` - Specific multiple posts ko ek saath edit karein\n\n' +
-        '2️⃣ **Custom Posts & Stickers:**\n' +
-        '• `/setprepost` - 30 minute pehle bhejne wala post set karein (Photo/Text/Forward)\n' +
-        '• `/setpostpost` - Session khatam hone ke baad wala post set karein\n' +
-        '• `/setwinsticker` - Win sticker set karein (reply karke ya send karke)\n' +
-        '• `/setlosssticker` - Loss sticker set karein (reply karke ya send karke)\n' +
-        '• `/preview` - Check karein ki kaisa post aur sticker save hai\n\n' +
-        '3️⃣ **Session Controls:**\n' +
-        '• `/startsession [channel_id]` - 6 rounds ka session abhi start karein\n' +
-        '• `/sendprepost [channel_id]` - Pre-session post turant test bhejein\n' +
-        '• `/sendpostpost [channel_id]` - End-session post turant test bhejein\n\n' +
-        '4️⃣ **Channel & Round Management:**\n' +
-        '• `/channels` - Configured channels list\n' +
-        '• `/addchannel <channel_id> <starting_round> [name]` - Naya channel jodein\n' +
-        '• `/delchannel <channel_id>` - Channel remove karein\n' +
-        '• `/randomround [on|off]` - Har session me random 3-digit start (100–994, 6 rounds +1) ON/OFF karein\n' +
-        '• `/setround <channel_id> <number>` - Round number reset/update karein\n' +
+        '1️⃣ **Per-Channel Customization:**\n' +
+        '• `/channels` - Har channel ko **alag-alag** customize karein (Pre-Post, End-Post, Stickers, Times, Round, Win Rate, Game Title, Link Replace)\n' +
+        '• `/setprepost [channel_id]` - Pre-session post set karein\n' +
+        '• `/setpostpost [channel_id]` - End-session post set karein\n' +
+        '• `/setwinsticker [channel_id]` / `/setlosssticker [channel_id]`\n' +
+        '• `/settimes [channel_id] <HH:MM...>` - Daily timing badlein\n\n' +
+        '2️⃣ **Auto-Posts & Link Replacement:**\n' +
+        '• `/autopost` - Custom Auto-Posts add, target channel select & schedule karein\n' +
+        '• `/replacelink` ya `/editpost` - Link replace karein (channel select ke saath)\n' +
+        '• `/editposts [t.me links...]` - Specific posts ek saath edit karein\n\n' +
+        '3️⃣ **Session & Round Controls:**\n' +
+        '• `/startsession [channel_id]` - 6 rounds ka session start karein\n' +
+        '• `/sendprepost [channel_id]` / `/sendpostpost [channel_id]` - Test post bhejein\n' +
+        '• `/preview [channel_id]` - Saved posts & stickers dekhein\n' +
+        '• `/addchannel <id> [round] [name]` / `/delchannel <id>`\n' +
+        '• `/randomround [channel_id] on|off|auto` | `/setround <channel_id> <num>`\n' +
+        '• `/setwinrate <channel_id> <pct>` | `/setgametitle <channel_id> <title>`\n' +
         '• `/pause <channel_id>` / `/resume <channel_id>`\n';
       await this.replyText(token, chatId, helpText, { parse_mode: 'Markdown' });
       return;
     }
 
     if (cmdName === 'preview') {
+      if (args.length) {
+        const idx = this.findChannelIdx(cfg, args[0]);
+        if (idx < 0) {
+          await this.replyText(token, chatId, `❌ Channel \`${args[0]}\` nahi mila.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        await this.sendPreviewMessage(token, chatId, cfg, idx);
+        return;
+      }
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          '👀 <b>Kis channel ka Preview dekhna chahte hain?</b>',
+          't_prev',
+          cfg,
+          { globalLabel: '🌐 Global Default Settings' }
+        );
+        return;
+      }
       await this.sendPreviewMessage(token, chatId, cfg);
       return;
     }
 
-    if (cmdName === 'setprepost') {
-      if (msg.reply_to_message) {
-        cfg.pre_post = extractMessageData(msg.reply_to_message);
-        this.saveConfig(cfg);
-        await this.replyText(token, chatId, '✅ Replied message ko **PRE-SESSION POST** set kar diya gaya hai!', { parse_mode: 'Markdown' });
+    if (cmdName === 'setprepost' || cmdName === 'setpostpost') {
+      const isPre = cmdName === 'setprepost';
+      const label = isPre ? 'Pre-Session Post' : 'End-Session Post';
+      const targetCh = args.length ? findChannel(cfg.channels, args[0]) : null;
+      const subFlag = args.length >= 2 ? args[1].toLowerCase() : (args.length === 1 && !targetCh ? args[0].toLowerCase() : '');
+
+      if (targetCh) {
+        if (subFlag === 'global' || subFlag === 'reset') {
+          if (isPre) delete targetCh.pre_post;
+          else delete targetCh.post_post;
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `🌐 Channel \`${targetCh.name}\` ka ${label} ab Global Default par reset ho gaya.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        if (msg.reply_to_message) {
+          const data = extractMessageData(msg.reply_to_message);
+          if (isPre) targetCh.pre_post = data;
+          else targetCh.post_post = data;
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `✅ Sirf **${targetCh.name}** ka ${label} update ho gaya!`, { parse_mode: 'Markdown' });
+          return;
+        }
+        sess.waitingState[String(userId)] = isPre ? 'waiting_ch_prepost' : 'waiting_ch_postpost';
+        sess.waitingContext[String(userId)] = { channel_id: targetCh.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `📩 <b>${escapeHtml(targetCh.name)}</b> ke liye naya <b>${label}</b> (Text, Photo, Video, Sticker ya Forward) bhejein.\n<i>(Sirf isi channel par change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
         return;
       }
-      sess.waitingState[String(userId)] = 'waiting_for_prepost';
+
+      if (msg.reply_to_message) {
+        const data = extractMessageData(msg.reply_to_message);
+        if ((cfg.channels || []).length >= 2) {
+          sess.tempPost[String(userId)] = data;
+          this.saveAdminSessions(sess);
+          await this.renderTargetChannelPicker(
+            token,
+            chatId,
+            `📌 <b>Yeh ${label} kis channel par lagana hai?</b>`,
+            isPre ? 't_pre' : 't_end',
+            cfg
+          );
+          return;
+        }
+        if (isPre) cfg.pre_post = data;
+        else cfg.post_post = data;
+        this.saveConfig(cfg);
+        await this.replyText(token, chatId, `✅ Replied message ko **${label}** set kar diya gaya hai!`, { parse_mode: 'Markdown' });
+        return;
+      }
+
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          `📩 <b>${label} kis channel ke liye set karna hai?</b>`,
+          isPre ? 'cmd_pre' : 'cmd_end',
+          cfg
+        );
+        return;
+      }
+
+      sess.waitingState[String(userId)] = isPre ? 'waiting_for_prepost' : 'waiting_for_postpost';
       this.saveAdminSessions(sess);
       await this.replyText(
         token,
         chatId,
-        '📩 **Pre-Session Post Setup Mode ON:**\n\n' +
-        'Ab aap jo bhi message (Text, Photo with caption, ya Forwarded message) yahan bhejenge, ' +
-        'wo prediction shuru hone ke **30 minutes pehle** automatically channel me jayega.\n\n' +
-        '*(Cancel karne ke liye /cancel likhein)*',
+        `📩 **${label} Setup Mode ON:**\nAb message (Text, Photo, Sticker ya Forward) yahan bhejein.\n*(Cancel: /cancel)*`,
         { parse_mode: 'Markdown' }
       );
       return;
     }
 
-    if (cmdName === 'setpostpost') {
-      if (msg.reply_to_message) {
-        cfg.post_post = extractMessageData(msg.reply_to_message);
-        this.saveConfig(cfg);
-        await this.replyText(token, chatId, '✅ Replied message ko **POST-SESSION POST** set kar diya gaya hai!', { parse_mode: 'Markdown' });
-        return;
-      }
-      sess.waitingState[String(userId)] = 'waiting_for_postpost';
-      this.saveAdminSessions(sess);
-      await this.replyText(
-        token,
-        chatId,
-        '📩 **Post-Session Post Setup Mode ON:**\n\n' +
-        'Ab aap jo bhi message bhejenge, wo 6 rounds poore hone ke baad automatically channel me send hoga.\n\n' +
-        '*(Cancel karne ke liye /cancel likhein)*',
-        { parse_mode: 'Markdown' }
-      );
-      return;
-    }
+    if (cmdName === 'setwinsticker' || cmdName === 'setlosssticker') {
+      const isWin = cmdName === 'setwinsticker';
+      const stkLabel = isWin ? 'WIN Sticker' : 'LOSS Sticker';
+      const targetCh = args.length ? findChannel(cfg.channels, args[0]) : null;
+      const subFlag = args.length >= 2 ? args[1].toLowerCase() : '';
 
-    if (cmdName === 'setwinsticker') {
-      if (msg.reply_to_message && msg.reply_to_message.sticker) {
-        cfg.stickers.win_sticker_id = msg.reply_to_message.sticker.file_id;
-        this.saveConfig(cfg);
-        await this.replyText(token, chatId, '✅ WIN Sticker successfully save ho gaya! (80% Win rate)', { parse_mode: 'Markdown' });
+      if (targetCh) {
+        if (subFlag === 'global' || subFlag === 'reset') {
+          if (targetCh.stickers) {
+            if (isWin) delete targetCh.stickers.win_sticker_id;
+            else delete targetCh.stickers.loss_sticker_id;
+            if (!targetCh.stickers.win_sticker_id && !targetCh.stickers.loss_sticker_id) delete targetCh.stickers;
+          }
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `🌐 Channel \`${targetCh.name}\` ka ${stkLabel} ab Global par reset ho gaya.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        if (msg.reply_to_message && msg.reply_to_message.sticker) {
+          targetCh.stickers = targetCh.stickers || {};
+          if (isWin) targetCh.stickers.win_sticker_id = msg.reply_to_message.sticker.file_id;
+          else targetCh.stickers.loss_sticker_id = msg.reply_to_message.sticker.file_id;
+          this.saveConfig(cfg);
+          await this.replyText(token, chatId, `✅ Sirf **${targetCh.name}** ka ${stkLabel} save ho gaya!`, { parse_mode: 'Markdown' });
+          return;
+        }
+        sess.waitingState[String(userId)] = isWin ? 'waiting_ch_winsticker' : 'waiting_ch_losssticker';
+        sess.waitingContext[String(userId)] = { channel_id: targetCh.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎨 <b>${escapeHtml(targetCh.name)}</b> ke liye apna <b>${stkLabel}</b> yahan bhejein.\n<i>(Sirf isi channel me change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
         return;
       }
-      sess.waitingState[String(userId)] = 'waiting_for_winsticker';
-      this.saveAdminSessions(sess);
-      await this.replyText(token, chatId, '🎯 Kripya apna **WIN Sticker** yahan bhejein jise aap channel me bhejna chahte hain.\n*(Cancel ke liye /cancel)*', { parse_mode: 'Markdown' });
-      return;
-    }
 
-    if (cmdName === 'setlosssticker') {
       if (msg.reply_to_message && msg.reply_to_message.sticker) {
-        cfg.stickers.loss_sticker_id = msg.reply_to_message.sticker.file_id;
+        const fid = msg.reply_to_message.sticker.file_id;
+        if ((cfg.channels || []).length >= 2) {
+          sess.tempSticker[String(userId)] = fid;
+          this.saveAdminSessions(sess);
+          await this.renderTargetChannelPicker(
+            token,
+            chatId,
+            `🎨 <b>Yeh ${stkLabel} kis channel par lagana hai?</b>`,
+            isWin ? 't_stkw' : 't_stkl',
+            cfg
+          );
+          return;
+        }
+        if (isWin) cfg.stickers.win_sticker_id = fid;
+        else cfg.stickers.loss_sticker_id = fid;
         this.saveConfig(cfg);
-        await this.replyText(token, chatId, '✅ LOSS Sticker successfully save ho gaya! (20% Loss rate)', { parse_mode: 'Markdown' });
+        await this.replyText(token, chatId, `✅ ${stkLabel} successfully save ho gaya!`, { parse_mode: 'Markdown' });
         return;
       }
-      sess.waitingState[String(userId)] = 'waiting_for_losssticker';
+
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          `🎨 <b>${stkLabel} kis channel ke liye set karna hai?</b>`,
+          isWin ? 'cmd_stkw' : 'cmd_stkl',
+          cfg
+        );
+        return;
+      }
+
+      sess.waitingState[String(userId)] = isWin ? 'waiting_for_winsticker' : 'waiting_for_losssticker';
       this.saveAdminSessions(sess);
-      await this.replyText(token, chatId, '❌ Kripya apna **LOSS Sticker** yahan bhejein jise aap channel me bhejna chahte hain.\n*(Cancel ke liye /cancel)*', { parse_mode: 'Markdown' });
+      await this.replyText(token, chatId, `🎯 Kripya apna **${stkLabel}** yahan bhejein.\n*(Cancel ke liye /cancel)*`, { parse_mode: 'Markdown' });
       return;
     }
 
     if (cmdName === 'cancel') {
       let hadState = Boolean(
         sess.waitingState[String(userId)] ||
+        (sess.waitingContext && sess.waitingContext[String(userId)]) ||
+        (sess.pendingTarget && sess.pendingTarget[String(userId)]) ||
         sess.autopostDraft[String(userId)] ||
         sess.editSessions[String(userId)]
       );
-      delete sess.waitingState[String(userId)];
-      delete sess.autopostDraft[String(userId)];
-      delete sess.editSessions[String(userId)];
+      this.clearUserStates(sess, userId);
       this.saveAdminSessions(sess);
 
       const repTask = this.getTask(`replace:${userId}`);
@@ -2006,17 +2590,21 @@ export class WingoBotDO extends DurableObject {
         if (msg.reply_to_message) {
           const postData = extractMessageData(msg.reply_to_message);
           if (timesList.length) {
-            const nextId = Math.max(0, ...(cfg.auto_posts || []).map((a) => Number(a.id || 0))) + 1;
-            cfg.auto_posts.push({
-              id: nextId,
-              name: `Auto-Post #${nextId}`,
-              ...postData,
-              times: timesList,
-              channels: [],
-              is_active: true
-            });
-            this.saveConfig(cfg);
-            await this.replyText(token, chatId, `✅ Auto-Post **#${nextId}** save & schedule ho gaya (\`${timesList.join(', ')}\` IST)!`, { parse_mode: 'Markdown' });
+            const draft = { mode: 'create', post_data: postData, times: timesList };
+            if ((cfg.channels || []).length >= 2) {
+              sess.autopostDraft[String(userId)] = draft;
+              this.saveAdminSessions(sess);
+              await this.renderTargetChannelPicker(
+                token,
+                chatId,
+                `📆 <b>Yeh Auto-Post kis channel me bhejna hai?</b>\n⏰ <b>IST:</b> <code>${escapeHtml(timesList.join(', '))}</code>`,
+                't_apnew',
+                cfg,
+                { globalLabel: '🌐 Sabhi Active Channels' }
+              );
+              return;
+            }
+            await this.finalizeAutopostCreate(token, chatId, cfg, sess, userId, draft, []);
           } else {
             sess.autopostDraft[String(userId)] = { mode: 'create', post_data: postData };
             sess.waitingState[String(userId)] = 'waiting_for_autopost_times';
@@ -2141,25 +2729,42 @@ export class WingoBotDO extends DurableObject {
       }
 
       if (rawArgs) {
-        const [oldS, newS] = splitReplacePair(rawArgs);
+        let scopedIds = null;
+        let effectiveRaw = rawArgs;
+        if (args.length && findChannel(cfg.channels, args[0])) {
+          const matchedCh = findChannel(cfg.channels, args[0]);
+          scopedIds = [matchedCh.channel_id];
+          effectiveRaw = rawArgs.slice(args[0].length).trim();
+        }
+
+        if (!effectiveRaw && scopedIds) {
+          sess.editSessions[String(userId)] = { targetChannelIds: scopedIds };
+          sess.waitingContext[String(userId)] = { channel_id: scopedIds[0] };
+          sess.waitingState[String(userId)] = 'waiting_ch_replacelink';
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, this.promptFirstLinkText(), { parse_mode: 'HTML' });
+          return;
+        }
+
+        const [oldS, newS] = splitReplacePair(effectiveRaw);
         if (oldS !== null) {
-          await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldS, newS);
+          await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, oldS, newS, scopedIds);
           return;
         }
-        let parts = rawArgs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        if (parts.length < 2) parts = rawArgs.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+        let parts = effectiveRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (parts.length < 2) parts = effectiveRaw.split(/\s+/).map((s) => s.trim()).filter(Boolean);
         if (parts.length === 2) {
-          await this.startGlobalLinkReplace(token, chatId, userId, cfg, parts[0], parts[1]);
+          await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, parts[0], parts[1], scopedIds);
           return;
         }
-        sess.editSessions[String(userId)] = { old_link: rawArgs };
+        sess.editSessions[String(userId)] = { old_link: effectiveRaw, targetChannelIds: scopedIds };
         sess.waitingState[String(userId)] = 'waiting_for_global_new_link';
         this.saveAdminSessions(sess);
         await this.replyText(
           token,
           chatId,
-          `✅ <b>1st Link (Existing):</b>\n<code>${escapeHtml(rawArgs)}</code>\n\n` +
-          '🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo iski jagah sabhi posts me lagana hai):',
+          `✅ <b>1st Link (Existing):</b>\n<code>${escapeHtml(effectiveRaw)}</code>\n\n` +
+          '🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo iski jagah lagana hai):',
           { parse_mode: 'HTML' }
         );
         return;
@@ -2205,25 +2810,44 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
-    if (cmdName === 'sendprepost') {
+    if (cmdName === 'sendprepost' || cmdName === 'sendpostpost') {
+      const isPre = cmdName === 'sendprepost';
       if (!(cfg.channels || []).length) {
         await this.replyText(token, chatId, '⚠️ Koi channel configure nahi hai.');
         return;
       }
-      const ch = (args.length && findChannel(cfg.channels, args[0])) || cfg.channels[0];
-      await sendCustomPost(token, ch.channel_id, cfg.pre_post, (c, m, u) => this.recordTrackedPost(c, m, u));
-      await this.replyText(token, chatId, `📢 Pre-session post \`${ch.channel_id}\` me bhej diya gaya!`, { parse_mode: 'Markdown' });
-      return;
-    }
-
-    if (cmdName === 'sendpostpost') {
-      if (!(cfg.channels || []).length) {
-        await this.replyText(token, chatId, '⚠️ Koi channel configure nahi hai.');
+      if (args.length) {
+        const ch = findChannel(cfg.channels, args[0]);
+        if (!ch) {
+          await this.replyText(token, chatId, `❌ Channel \`${args[0]}\` list me nahi mila.`, { parse_mode: 'Markdown' });
+          return;
+        }
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        const postObj = isPre ? eff.prePost : eff.postPost;
+        await sendCustomPost(token, ch.channel_id, postObj, (c, m, u) => this.recordTrackedPost(c, m, u));
+        await this.replyText(
+          token,
+          chatId,
+          `${isPre ? '📢 Pre-session' : '🏁 End-session'} post \`${ch.name}\` (\`${ch.channel_id}\`) me bhej diya gaya!`,
+          { parse_mode: 'Markdown' }
+        );
         return;
       }
-      const ch = (args.length && findChannel(cfg.channels, args[0])) || cfg.channels[0];
-      await sendCustomPost(token, ch.channel_id, cfg.post_post, (c, m, u) => this.recordTrackedPost(c, m, u));
-      await this.replyText(token, chatId, `🏁 End-session post \`${ch.channel_id}\` me bhej diya gaya!`, { parse_mode: 'Markdown' });
+      if (cfg.channels.length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          isPre ? '📢 <b>Pre-Post kis channel me bhejna hai?</b>' : '🏁 <b>End-Post kis channel me bhejna hai?</b>',
+          isPre ? 't_sndpre' : 't_sndend',
+          cfg,
+          { globalLabel: '🌐 Sabhi Active Channels Me Bhejein' }
+        );
+        return;
+      }
+      const ch = cfg.channels[0];
+      const eff = getEffectiveChannelSettings(ch, cfg);
+      await sendCustomPost(token, ch.channel_id, isPre ? eff.prePost : eff.postPost, (c, m, u) => this.recordTrackedPost(c, m, u));
+      await this.replyText(token, chatId, `${isPre ? '📢 Pre-session' : '🏁 End-session'} post \`${ch.channel_id}\` me bhej diya gaya!`, { parse_mode: 'Markdown' });
       return;
     }
 
@@ -2264,13 +2888,15 @@ export class WingoBotDO extends DurableObject {
         });
       }
       this.saveConfig(cfg);
+      const sessTimesStr = ((cfg.session_settings && cfg.session_settings.session_times) || ['11:00', '23:00']).join(', ');
       await this.replyText(
         token,
         chatId,
         `✅ Channel successfully add ho gaya!\n\n` +
         `• **Channel:** \`${channelId}\`\n` +
         `• **Round Start:** ${roundNum}\n` +
-        `• **Daily Schedule:** 11:00 AM & 11:00 PM (30 min pehle post) 🚀`,
+        `• **Schedule (Global Default):** \`${sessTimesStr}\` IST\n\n` +
+        `⚙️ Is channel ko alag customize karne ke liye \`/channels\` dabayein!`,
         { parse_mode: 'Markdown' }
       );
       return;
@@ -2565,20 +3191,22 @@ export class WingoBotDO extends DurableObject {
       const draft = sess.autopostDraft[String(userId)] || { mode: 'create' };
       const presetTimes = draft.times || [];
       if (presetTimes.length) {
-        const nextId = Math.max(0, ...(cfg.auto_posts || []).map((a) => Number(a.id || 0))) + 1;
-        cfg.auto_posts.push({
-          id: nextId,
-          name: `Auto-Post #${nextId}`,
-          ...postData,
-          times: presetTimes,
-          channels: [],
-          is_active: true
-        });
-        this.saveConfig(cfg);
-        delete sess.waitingState[String(userId)];
-        delete sess.autopostDraft[String(userId)];
-        this.saveAdminSessions(sess);
-        await this.replyText(token, chatId, `✅ Auto-Post **#${nextId}** save & schedule ho gaya (\`${presetTimes.join(', ')}\` IST)!`, { parse_mode: 'Markdown' });
+        const nextDraft = { mode: 'create', post_data: postData, times: presetTimes };
+        if ((cfg.channels || []).length >= 2) {
+          sess.autopostDraft[String(userId)] = nextDraft;
+          delete sess.waitingState[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.renderTargetChannelPicker(
+            token,
+            chatId,
+            `📆 <b>Yeh Auto-Post kis channel me bhejna hai?</b>\n⏰ <b>IST:</b> <code>${escapeHtml(presetTimes.join(', '))}</code>`,
+            't_apnew',
+            cfg,
+            { globalLabel: '🌐 Sabhi Active Channels' }
+          );
+        } else {
+          await this.finalizeAutopostCreate(token, chatId, cfg, sess, userId, nextDraft, []);
+        }
       } else {
         draft.post_data = postData;
         sess.autopostDraft[String(userId)] = draft;
@@ -2626,20 +3254,22 @@ export class WingoBotDO extends DurableObject {
           await this.replyText(token, chatId, '⚠️ Draft expire ho gaya. Dubara `/autopost add` karein.', { parse_mode: 'Markdown' });
           return;
         }
-        const nextId = Math.max(0, ...(cfg.auto_posts || []).map((a) => Number(a.id || 0))) + 1;
-        cfg.auto_posts.push({
-          id: nextId,
-          name: `Auto-Post #${nextId}`,
-          ...draft.post_data,
-          times: timesList,
-          channels: [],
-          is_active: true
-        });
-        this.saveConfig(cfg);
-        delete sess.waitingState[String(userId)];
-        delete sess.autopostDraft[String(userId)];
-        this.saveAdminSessions(sess);
-        await this.replyText(token, chatId, `✅ Auto-Post **#${nextId}** save ho gaya! Schedule: \`${timesList.join(', ') || 'Manual Only'}\` IST 🚀`, { parse_mode: 'Markdown' });
+        draft.times = timesList;
+        if ((cfg.channels || []).length >= 2) {
+          sess.autopostDraft[String(userId)] = draft;
+          delete sess.waitingState[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.renderTargetChannelPicker(
+            token,
+            chatId,
+            `📆 <b>Yeh Auto-Post kis channel me bhejna hai?</b>\n⏰ <b>IST:</b> <code>${escapeHtml(timesList.join(', ') || 'Manual Only')}</code>`,
+            't_apnew',
+            cfg,
+            { globalLabel: '🌐 Sabhi Active Channels' }
+          );
+          return;
+        }
+        await this.finalizeAutopostCreate(token, chatId, cfg, sess, userId, draft, []);
       }
       return;
     }
@@ -2714,7 +3344,7 @@ export class WingoBotDO extends DurableObject {
       if (oldS !== null) {
         delete sess.waitingState[String(userId)];
         this.saveAdminSessions(sess);
-        await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldS, newS);
+        await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, oldS, newS);
         return;
       }
 
@@ -2722,7 +3352,7 @@ export class WingoBotDO extends DurableObject {
       if (lines.length === 2) {
         delete sess.waitingState[String(userId)];
         this.saveAdminSessions(sess);
-        await this.startGlobalLinkReplace(token, chatId, userId, cfg, lines[0], lines[1]);
+        await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, lines[0], lines[1]);
         return;
       }
 
@@ -2730,7 +3360,7 @@ export class WingoBotDO extends DurableObject {
       if (tokens.length === 2) {
         delete sess.waitingState[String(userId)];
         this.saveAdminSessions(sess);
-        await this.startGlobalLinkReplace(token, chatId, userId, cfg, tokens[0], tokens[1]);
+        await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, tokens[0], tokens[1]);
         return;
       }
 
@@ -2746,7 +3376,7 @@ export class WingoBotDO extends DurableObject {
         token,
         chatId,
         `✅ <b>1st Link (Existing):</b>\n<code>${escapeHtml(raw)}</code>\n\n` +
-        '🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo 1st link ki jagah sabhi posts me lagana hai):',
+        '🔗 Ab <b>2nd Link bhejein</b> (Naya / Changing link jo 1st link ki jagah lagana hai):',
         { parse_mode: 'HTML' }
       );
       return;
@@ -2760,9 +3390,11 @@ export class WingoBotDO extends DurableObject {
         await this.replyText(token, chatId, '⚠️ Valid 2nd link bhejein (/cancel to abort).');
         return;
       }
+      const targetIds = editSess.targetChannelIds || null;
       delete sess.waitingState[String(userId)];
+      if (sess.waitingContext) delete sess.waitingContext[String(userId)];
       this.saveAdminSessions(sess);
-      await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldLink, newLink);
+      await this.initiateGlobalReplaceWithScopePrompt(token, chatId, userId, cfg, sess, oldLink, newLink, targetIds);
       return;
     }
 
@@ -2880,6 +3512,318 @@ export class WingoBotDO extends DurableObject {
       } else {
         await this.replyText(token, chatId, `❌ Edit failed on \`${l.label}\`: ${res.error}\nDubara bhejein ya \`skip\` likhein.`, { parse_mode: 'Markdown' });
       }
+      return;
+    }
+
+    // --- PER-CHANNEL ISOLATED INPUT STATES ---
+    if (state.startsWith('waiting_ch_')) {
+      const { ch, idx } = this.getWaitingChannel(cfg, sess, userId);
+      if (!ch || idx < 0) {
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(token, chatId, '❌ Target channel nahi mila (shayed remove ho gaya). `/channels` check karein.', { parse_mode: 'Markdown' });
+        return;
+      }
+      const backKb = { inline_keyboard: [[{ text: `⚙️ Back to ${(ch.name || 'Channel').slice(0, 22)}`, callback_data: `manage_ch_${idx}` }]] };
+
+      if (state === 'waiting_ch_round') {
+        const num = parseInt((msg.text || '').trim(), 10);
+        if (Number.isNaN(num) || num < 0) {
+          await this.replyText(token, chatId, '⚠️ Valid round number digit me bhejein (e.g. `655`). (/cancel)', { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.current_round = num;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        const extraKb = [...backKb.inline_keyboard];
+        let note = '';
+        if (eff.randomRoundMode) {
+          note = '\n\nℹ️ <i>Random 3-Digit Mode abhi ON hai — fixed round chalane ke liye neeche se OFF karein:</i>';
+          extraKb.unshift([{ text: '🎯 Random Mode OFF Karein (Sirf is channel par)', callback_data: `ch_action_random_${idx}` }]);
+        }
+        await this.replyText(
+          token,
+          chatId,
+          `🎯 Sirf <b>${escapeHtml(ch.name)}</b> ka Round Number set ho gaya: <b>${num}</b>${note}`,
+          { parse_mode: 'HTML', reply_markup: { inline_keyboard: extraKb } }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_gametitle') {
+        const title = (msg.text || '').trim();
+        if (!title) {
+          await this.replyText(token, chatId, '⚠️ Valid game title text bhejein (e.g. `WINGO 1 MIN`). (/cancel)', { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.game_title = title;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎮 Sirf <b>${escapeHtml(ch.name)}</b> ka Game Title set ho gaya: <code>${escapeHtml(title)}</code>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_name') {
+        const newName = (msg.text || '').trim();
+        if (!newName) {
+          await this.replyText(token, chatId, '⚠️ Valid channel display name bhejein. (/cancel)');
+          return;
+        }
+        ch.name = newName;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `📝 Channel rename ho gaya: <b>${escapeHtml(newName)}</b>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_winrate') {
+        const raw = (msg.text || '').trim().toLowerCase();
+        if (raw === 'global' || raw === 'reset') {
+          delete ch.win_rate;
+          this.saveConfig(cfg);
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, `🌐 <b>${escapeHtml(ch.name)}</b> ka Win Rate Global par reset ho gaya.`, { parse_mode: 'HTML', reply_markup: backKb });
+          return;
+        }
+        const pct = Number(raw.replace('%', '').trim());
+        if (Number.isNaN(pct) || pct < 10 || pct > 100) {
+          await this.replyText(token, chatId, '⚠️ Win rate `10` se `100` ke beech number me bhejein (e.g. `85`), ya `global`. (/cancel)', { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.win_rate = pct / 100.0;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎲 Sirf <b>${escapeHtml(ch.name)}</b> ka Win Rate set ho gaya: <b>${pct.toFixed(0)}%</b>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_roundscount') {
+        const raw = (msg.text || '').trim().toLowerCase();
+        if (raw === 'global' || raw === 'reset') {
+          delete ch.rounds_per_session;
+          this.saveConfig(cfg);
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, `🌐 <b>${escapeHtml(ch.name)}</b> ke rounds Global par reset ho gaye.`, { parse_mode: 'HTML', reply_markup: backKb });
+          return;
+        }
+        const n = parseInt(raw, 10);
+        if (Number.isNaN(n) || n < 1 || n > 50) {
+          await this.replyText(token, chatId, '⚠️ Rounds count `1` se `50` ke beech bhejein (e.g. `6`), ya `global`. (/cancel)', { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.rounds_per_session = n;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🔢 Sirf <b>${escapeHtml(ch.name)}</b> ke Rounds per session set ho gaye: <b>${n}</b>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_times') {
+        const raw = (msg.text || '').trim();
+        const low = raw.toLowerCase();
+        if (low === 'global' || low === 'reset' || low === 'auto') {
+          delete ch.session_times;
+          this.saveConfig(cfg);
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, `🌐 <b>${escapeHtml(ch.name)}</b> ab Global session times use karega.`, { parse_mode: 'HTML', reply_markup: backKb });
+          return;
+        }
+        if (low === 'off' || low === 'manual' || low === 'none') {
+          ch.session_times = [];
+          this.saveConfig(cfg);
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, `🔕 Sirf <b>${escapeHtml(ch.name)}</b> ka auto schedule OFF (Manual Only) ho gaya.`, { parse_mode: 'HTML', reply_markup: backKb });
+          return;
+        }
+        const { times, error } = parseTimesTokens(raw.split(/\s+/));
+        if (error) {
+          await this.replyText(token, chatId, error, { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.session_times = times;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `⏰ Sirf <b>${escapeHtml(ch.name)}</b> ke Daily IST Times set ho gaye: <code>${escapeHtml(times.join(', '))}</code>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_preoffset') {
+        const raw = (msg.text || '').trim().toLowerCase();
+        if (raw === 'global' || raw === 'reset') {
+          delete ch.pre_post_minutes_before;
+          this.saveConfig(cfg);
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.replyText(token, chatId, `🌐 <b>${escapeHtml(ch.name)}</b> ka Pre-Post offset Global par reset ho gaya.`, { parse_mode: 'HTML', reply_markup: backKb });
+          return;
+        }
+        const mins = parseInt(raw, 10);
+        if (Number.isNaN(mins) || mins < 0 || mins > 180) {
+          await this.replyText(token, chatId, '⚠️ Minutes `0` se `180` ke beech dalein (e.g. `30`, `15`, `10`), ya `global`. (/cancel)', { parse_mode: 'Markdown' });
+          return;
+        }
+        ch.pre_post_minutes_before = mins;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `⏱️ Sirf <b>${escapeHtml(ch.name)}</b> me Pre-Post ab session se <b>${mins} minute pehle</b> jayega!`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_prepost') {
+        ch.pre_post = extractMessageData(msg);
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `✅ Sirf <b>${escapeHtml(ch.name)}</b> ka <b>Pre-Session Post</b> update ho gaya!\n<i>(Dusre channel me koi change nahi hua.)</i>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_postpost') {
+        ch.post_post = extractMessageData(msg);
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `✅ Sirf <b>${escapeHtml(ch.name)}</b> ka <b>End-Session Post</b> update ho gaya!\n<i>(Dusre channel me koi change nahi hua.)</i>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_winsticker' || state === 'waiting_ch_losssticker') {
+        if (!msg.sticker) {
+          await this.replyText(token, chatId, '⚠️ Kripya valid Telegram sticker bhejein. (/cancel to abort)');
+          return;
+        }
+        const isWin = state === 'waiting_ch_winsticker';
+        ch.stickers = ch.stickers || {};
+        if (isWin) ch.stickers.win_sticker_id = msg.sticker.file_id;
+        else ch.stickers.loss_sticker_id = msg.sticker.file_id;
+        this.saveConfig(cfg);
+        delete sess.waitingState[String(userId)];
+        delete sess.waitingContext[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `✅ Sirf <b>${escapeHtml(ch.name)}</b> ka <b>${isWin ? 'WIN 💚' : 'LOSS ❤️'} Sticker</b> save ho gaya!\n<i>(Dusre channel me koi change nahi hua.)</i>`,
+          { parse_mode: 'HTML', reply_markup: backKb }
+        );
+        return;
+      }
+
+      if (state === 'waiting_ch_replacelink') {
+        const raw = (msg.text || msg.caption || '').trim();
+        const postRefs = extractPostRefsFromMessage(msg);
+        if (postRefs.length) {
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.loadEditSessionAndRender(token, chatId, userId, postRefs, false);
+          return;
+        }
+        const [oldS, newS] = splitReplacePair(raw);
+        if (oldS !== null) {
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.startGlobalLinkReplace(token, chatId, userId, cfg, oldS, newS, [ch.channel_id]);
+          return;
+        }
+        const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (lines.length === 2) {
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.startGlobalLinkReplace(token, chatId, userId, cfg, lines[0], lines[1], [ch.channel_id]);
+          return;
+        }
+        const tokens = raw.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+        if (tokens.length === 2) {
+          delete sess.waitingState[String(userId)];
+          delete sess.waitingContext[String(userId)];
+          this.saveAdminSessions(sess);
+          await this.startGlobalLinkReplace(token, chatId, userId, cfg, tokens[0], tokens[1], [ch.channel_id]);
+          return;
+        }
+        if (!raw) {
+          await this.replyText(token, chatId, '⚠️ Valid 1st link bhejein (/cancel to abort).');
+          return;
+        }
+        sess.editSessions[String(userId)] = { old_link: raw, targetChannelIds: [ch.channel_id] };
+        sess.waitingState[String(userId)] = 'waiting_for_global_new_link';
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `✅ <b>Scope:</b> ${escapeHtml(ch.name)}\n<b>1st Link:</b> <code>${escapeHtml(raw)}</code>\n\n🔗 Ab <b>2nd Link bhejein</b> (Naya link):`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
     }
   }
 
@@ -2903,6 +3847,17 @@ export class WingoBotDO extends DurableObject {
       const active = (cfg.channels || []).filter((c) => c.is_active !== false);
       if (!active.length) {
         await this.replyText(token, chatId, 'Pehle `/addchannel` karein.', { parse_mode: 'Markdown' });
+        return;
+      }
+      if (active.length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          '🚀 <b>Kis channel me 6-round session START karna hai?</b>',
+          't_start',
+          cfg,
+          { globalLabel: '🔥 Sabhi Active Channels Me Start Karein' }
+        );
         return;
       }
       for (const ch of active) {
@@ -2929,8 +3884,20 @@ export class WingoBotDO extends DurableObject {
         await this.replyText(token, chatId, 'Pehle channel add karein.');
         return;
       }
+      if (active.length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          '📢 <b>Pre-Session Post kis channel me bhejna hai?</b>',
+          't_sndpre',
+          cfg,
+          { globalLabel: '🌐 Sabhi Active Channels (Har ek ka apna post)' }
+        );
+        return;
+      }
       for (const ch of active) {
-        await sendCustomPost(token, ch.channel_id, cfg.pre_post, (c, m, u) => this.recordTrackedPost(c, m, u));
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await sendCustomPost(token, ch.channel_id, eff.prePost, (c, m, u) => this.recordTrackedPost(c, m, u));
         await this.replyText(token, chatId, `📢 Pre-session post \`${ch.channel_id}\` me bhej diya gaya!`, { parse_mode: 'Markdown' });
       }
       return;
@@ -2943,6 +3910,7 @@ export class WingoBotDO extends DurableObject {
 
     if (data === 'btn_editposts') {
       delete sess.editSessions[String(userId)];
+      delete sess.waitingContext[String(userId)];
       sess.waitingState[String(userId)] = 'waiting_for_editpost_input';
       this.saveAdminSessions(sess);
       await this.replyText(token, chatId, this.promptFirstLinkText(), { parse_mode: 'HTML' });
@@ -2950,6 +3918,17 @@ export class WingoBotDO extends DurableObject {
     }
 
     if (data === 'btn_preview') {
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          '👀 <b>Kis channel ka Preview dekhna chahte hain?</b>',
+          't_prev',
+          cfg,
+          { globalLabel: '🌐 Global Default Settings' }
+        );
+        return;
+      }
       await this.sendPreviewMessage(token, chatId, cfg);
       return;
     }
@@ -3023,51 +4002,65 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
-    if (data === 'set_sticker_win') {
+    if (data === 'set_sticker_win' || data === 'set_sticker_loss') {
       const stkId = sess.tempSticker[String(userId)];
-      if (stkId) {
-        cfg.stickers.win_sticker_id = stkId;
-        this.saveConfig(cfg);
-        await this.editMsgText(token, chatId, messageId, '✅ Yeh sticker **WIN Sticker (80% Win Rate)** ke roop me save ho gaya! 💚', { parse_mode: 'Markdown' });
-      } else {
+      if (!stkId) {
         await this.editMsgText(token, chatId, messageId, '⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.');
+        return;
       }
+      const isWin = data === 'set_sticker_win';
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          `${isWin ? '💚 <b>WIN Sticker</b>' : '❤️ <b>LOSS Sticker</b>'} kis channel me lagana hai?`,
+          isWin ? 't_stkw' : 't_stkl',
+          cfg,
+          { editMsgId: messageId }
+        );
+        return;
+      }
+      if (isWin) cfg.stickers.win_sticker_id = stkId;
+      else cfg.stickers.loss_sticker_id = stkId;
+      this.saveConfig(cfg);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        isWin ? '✅ Yeh sticker **WIN Sticker** ke roop me save ho gaya! 💚' : '✅ Yeh sticker **LOSS Sticker** ke roop me save ho gaya! ❤️',
+        { parse_mode: 'Markdown' }
+      );
       return;
     }
 
-    if (data === 'set_sticker_loss') {
-      const stkId = sess.tempSticker[String(userId)];
-      if (stkId) {
-        cfg.stickers.loss_sticker_id = stkId;
-        this.saveConfig(cfg);
-        await this.editMsgText(token, chatId, messageId, '✅ Yeh sticker **LOSS Sticker (20% Loss Rate)** ke roop me save ho gaya! ❤️', { parse_mode: 'Markdown' });
-      } else {
-        await this.editMsgText(token, chatId, messageId, '⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.');
-      }
-      return;
-    }
-
-    if (data === 'set_post_pre') {
+    if (data === 'set_post_pre' || data === 'set_post_end') {
       const postData = sess.tempPost[String(userId)];
-      if (postData) {
-        cfg.pre_post = postData;
-        this.saveConfig(cfg);
-        await this.editMsgText(token, chatId, messageId, '✅ Yeh post **Pre-Session Announcement (30 min pehle)** set ho gaya! 📢', { parse_mode: 'Markdown' });
-      } else {
+      if (!postData) {
         await this.editMsgText(token, chatId, messageId, '⚠️ Post cache expire ho gaya. Dubara post bhejein.');
+        return;
       }
-      return;
-    }
-
-    if (data === 'set_post_end') {
-      const postData = sess.tempPost[String(userId)];
-      if (postData) {
-        cfg.post_post = postData;
-        this.saveConfig(cfg);
-        await this.editMsgText(token, chatId, messageId, '✅ Yeh post **End-Session Announcement (Session ke baad)** set ho gaya! 🏁', { parse_mode: 'Markdown' });
-      } else {
-        await this.editMsgText(token, chatId, messageId, '⚠️ Post cache expire ho gaya. Dubara post bhejein.');
+      const isPre = data === 'set_post_pre';
+      if ((cfg.channels || []).length >= 2) {
+        await this.renderTargetChannelPicker(
+          token,
+          chatId,
+          `${isPre ? '📢 <b>Pre-Post (30m pehle)</b>' : '🏁 <b>End-Post (Session ke baad)</b>'} kis channel me set karna hai?`,
+          isPre ? 't_pre' : 't_end',
+          cfg,
+          { editMsgId: messageId }
+        );
+        return;
       }
+      if (isPre) cfg.pre_post = postData;
+      else cfg.post_post = postData;
+      this.saveConfig(cfg);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        isPre ? '✅ Yeh post **Pre-Session Announcement** set ho gaya! 📢' : '✅ Yeh post **End-Session Announcement** set ho gaya! 🏁',
+        { parse_mode: 'Markdown' }
+      );
       return;
     }
 
@@ -3090,6 +4083,300 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
+    if (data === 't_cancel') {
+      delete sess.pendingTarget[String(userId)];
+      delete sess.tempPost[String(userId)];
+      delete sess.tempSticker[String(userId)];
+      delete sess.autopostDraft[String(userId)];
+      delete sess.waitingState[String(userId)];
+      delete sess.waitingContext[String(userId)];
+      this.saveAdminSessions(sess);
+      await this.editMsgText(token, chatId, messageId, '🚫 Action cancel kar diya gaya.');
+      return;
+    }
+
+    // --- TARGET CHANNEL PICKER CALLBACKS (t_*) ---
+    if (data.startsWith('t_stkw_') || data.startsWith('t_stkl_')) {
+      const isWin = data.startsWith('t_stkw_');
+      const stkId = sess.tempSticker[String(userId)];
+      if (!stkId) {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Sticker cache expire ho gaya. Dubara sticker bhejein.');
+        return;
+      }
+      if (data.endsWith('_all')) {
+        if (isWin) cfg.stickers.win_sticker_id = stkId;
+        else cfg.stickers.loss_sticker_id = stkId;
+        this.saveConfig(cfg);
+        delete sess.tempSticker[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.editMsgText(
+          token,
+          chatId,
+          messageId,
+          `✅ <b>Global Default ${isWin ? 'WIN 💚' : 'LOSS ❤️'} Sticker</b> save ho gaya!`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+      ch.stickers = ch.stickers || {};
+      if (isWin) ch.stickers.win_sticker_id = stkId;
+      else ch.stickers.loss_sticker_id = stkId;
+      this.saveConfig(cfg);
+      delete sess.tempSticker[String(userId)];
+      this.saveAdminSessions(sess);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        `✅ Sirf <b>${escapeHtml(ch.name)}</b> ka <b>${isWin ? 'WIN 💚' : 'LOSS ❤️'} Sticker</b> save ho gaya!\n<i>(Dusre channel me koi change nahi hua.)</i>`,
+        { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: `⚙️ ${ch.name}`, callback_data: `manage_ch_${chIdx}` }]] } }
+      );
+      return;
+    }
+
+    if (data.startsWith('t_pre_') || data.startsWith('t_end_')) {
+      const isPre = data.startsWith('t_pre_');
+      const postData = sess.tempPost[String(userId)];
+      if (!postData) {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Post cache expire ho gaya. Dubara post bhejein.');
+        return;
+      }
+      if (data.endsWith('_all')) {
+        if (isPre) cfg.pre_post = postData;
+        else cfg.post_post = postData;
+        this.saveConfig(cfg);
+        delete sess.tempPost[String(userId)];
+        this.saveAdminSessions(sess);
+        await this.editMsgText(
+          token,
+          chatId,
+          messageId,
+          `✅ <b>Global Default ${isPre ? 'Pre-Post 📢' : 'End-Post 🏁'}</b> set ho gaya!`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+      if (isPre) ch.pre_post = postData;
+      else ch.post_post = postData;
+      this.saveConfig(cfg);
+      delete sess.tempPost[String(userId)];
+      this.saveAdminSessions(sess);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        `✅ Sirf <b>${escapeHtml(ch.name)}</b> ka <b>${isPre ? 'Pre-Post 📢' : 'End-Post 🏁'}</b> set ho gaya!\n<i>(Dusre channel me koi change nahi hua.)</i>`,
+        { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: `⚙️ ${ch.name}`, callback_data: `manage_ch_${chIdx}` }]] } }
+      );
+      return;
+    }
+
+    if (data.startsWith('t_apnew_')) {
+      const draft = sess.autopostDraft[String(userId)];
+      if (!draft || !draft.post_data) {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Auto-Post draft expire ho gaya. Dubara `/autopost add` karein.');
+        return;
+      }
+      let targetChannels = [];
+      if (!data.endsWith('_all')) {
+        const chIdx = parseInt(data.split('_')[3], 10);
+        const ch = (cfg.channels || [])[chIdx];
+        if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+        targetChannels = [ch.channel_id];
+      }
+      await tgCall(token, 'deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => null);
+      await this.finalizeAutopostCreate(token, chatId, cfg, sess, userId, draft, targetChannels);
+      return;
+    }
+
+    if (data.startsWith('t_tm_')) {
+      const pending = sess.pendingTarget[String(userId)];
+      if (!pending || pending.type !== 'times') {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Timing request expire ho gayi. Dubara `/settimes` bhejein.');
+        return;
+      }
+      const times = pending.times;
+      delete sess.pendingTarget[String(userId)];
+      this.saveAdminSessions(sess);
+
+      if (data.endsWith('_all')) {
+        cfg.session_settings = cfg.session_settings || {};
+        cfg.session_settings.session_times = times;
+        this.saveConfig(cfg);
+        await this.editMsgText(
+          token,
+          chatId,
+          messageId,
+          `✅ <b>Global Daily Session Timings</b> update ho gayi: <code>${escapeHtml(times.join(', '))}</code> (IST)`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+      ch.session_times = times;
+      this.saveConfig(cfg);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        `✅ Sirf <b>${escapeHtml(ch.name)}</b> ki Daily Timings set ho gayi: <code>${escapeHtml(times.join(', '))}</code> (IST)`,
+        { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: `⚙️ ${ch.name}`, callback_data: `manage_ch_${chIdx}` }]] } }
+      );
+      return;
+    }
+
+    if (data.startsWith('t_repl_')) {
+      const pending = sess.pendingTarget[String(userId)];
+      if (!pending || pending.type !== 'replace') {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Replace link draft expire ho gaya. Dubara `/replacelink` run karein.');
+        return;
+      }
+      let scopeIds = null;
+      if (!data.endsWith('_all')) {
+        const chIdx = parseInt(data.split('_')[3], 10);
+        const ch = (cfg.channels || [])[chIdx];
+        if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+        scopeIds = [ch.channel_id];
+      }
+      delete sess.pendingTarget[String(userId)];
+      this.saveAdminSessions(sess);
+      await tgCall(token, 'deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => null);
+      await this.startGlobalLinkReplace(token, chatId, userId, cfg, pending.oldLink, pending.newLink, scopeIds);
+      return;
+    }
+
+    if (data.startsWith('t_start_')) {
+      let targets = [];
+      if (data.endsWith('_all')) {
+        targets = (cfg.channels || []).filter((c) => c.is_active !== false);
+      } else {
+        const chIdx = parseInt(data.split('_')[3], 10);
+        const ch = (cfg.channels || [])[chIdx];
+        if (ch) targets = [ch];
+      }
+      if (!targets.length) {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Koi active target channel nahi mila.');
+        return;
+      }
+      const report = [];
+      for (const ch of targets) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        const started = await this.startChannelSession(ch, cfg);
+        const rangeInfo = eff.randomRoundMode
+          ? ` (Rounds: <code>${ch.current_round}</code> → <code>${ch.current_round + eff.roundsCount - 1}</code>)`
+          : '';
+        report.push(
+          started
+            ? `🚀 <b>${escapeHtml(ch.name)}</b>: ${eff.roundsCount}-round session START ho raha hai!${rangeInfo}`
+            : `⚠️ <b>${escapeHtml(ch.name)}</b>: session already chal raha hai.`
+        );
+      }
+      await this.editMsgText(token, chatId, messageId, report.join('\n'), { parse_mode: 'HTML' });
+      return;
+    }
+
+    if (data.startsWith('t_sndpre_') || data.startsWith('t_sndend_')) {
+      const isPre = data.startsWith('t_sndpre_');
+      let targets = [];
+      if (data.endsWith('_all')) {
+        targets = (cfg.channels || []).filter((c) => c.is_active !== false);
+      } else {
+        const chIdx = parseInt(data.split('_')[3], 10);
+        const ch = (cfg.channels || [])[chIdx];
+        if (ch) targets = [ch];
+      }
+      if (!targets.length) {
+        await this.editMsgText(token, chatId, messageId, '⚠️ Koi active target channel nahi mila.');
+        return;
+      }
+      const sentNames = [];
+      for (const ch of targets) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await sendCustomPost(token, ch.channel_id, isPre ? eff.prePost : eff.postPost, (c, m, u) => this.recordTrackedPost(c, m, u));
+        sentNames.push(`✅ <b>${escapeHtml(ch.name)}</b> (<code>${escapeHtml(ch.channel_id)}</code>)`);
+      }
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        `${isPre ? '📢 <b>Pre-Post bheja gaya:</b>' : '🏁 <b>End-Post bheja gaya:</b>'}\n${sentNames.join('\n')}`,
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+
+    if (data.startsWith('t_prev_')) {
+      if (data.endsWith('_all')) {
+        await tgCall(token, 'deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => null);
+        await this.sendPreviewMessage(token, chatId, cfg, null);
+        return;
+      }
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await tgCall(token, 'deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => null);
+      await this.sendPreviewMessage(token, chatId, cfg, chIdx);
+      return;
+    }
+
+    // --- COMMAND SETUP CHANNEL PICKER CALLBACKS (cmd_*) ---
+    if (data.startsWith('cmd_pre_') || data.startsWith('cmd_end_') || data.startsWith('cmd_stkw_') || data.startsWith('cmd_stkl_')) {
+      const parts = data.split('_');
+      const kind = parts[1]; // pre, end, stkw, stkl
+      const isGlobal = parts[2] === 'all';
+      const labelMap = {
+        pre: 'Pre-Session Post (Text/Photo/Sticker/Forward)',
+        end: 'End-Session Post (Text/Photo/Sticker)',
+        stkw: 'WIN Sticker',
+        stkl: 'LOSS Sticker'
+      };
+      if (isGlobal) {
+        const stateMap = {
+          pre: 'waiting_for_prepost',
+          end: 'waiting_for_postpost',
+          stkw: 'waiting_for_winsticker',
+          stkl: 'waiting_for_losssticker'
+        };
+        delete sess.waitingContext[String(userId)];
+        sess.waitingState[String(userId)] = stateMap[kind];
+        this.saveAdminSessions(sess);
+        await this.editMsgText(
+          token,
+          chatId,
+          messageId,
+          `🌐 <b>Global ${labelMap[kind]}</b>\nAb message/sticker yahan bhejein. <i>(Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+      const chIdx = parseInt(parts[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (!ch) return await this.editMsgText(token, chatId, messageId, '❌ Channel nahi mila.');
+      const stateMapCh = {
+        pre: 'waiting_ch_prepost',
+        end: 'waiting_ch_postpost',
+        stkw: 'waiting_ch_winsticker',
+        stkl: 'waiting_ch_losssticker'
+      };
+      sess.waitingState[String(userId)] = stateMapCh[kind];
+      sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+      this.saveAdminSessions(sess);
+      await this.editMsgText(
+        token,
+        chatId,
+        messageId,
+        `📩 <b>${escapeHtml(ch.name)}</b> ke liye <b>${labelMap[kind]}</b> yahan bhejein.\n<i>(Sirf isi channel par lagu hoga. Cancel: /cancel)</i>`,
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+
     if (data === 'ap_list') {
       await this.renderAutopostList(token, chatId, cfg, messageId);
       return;
@@ -3106,6 +4393,45 @@ export class WingoBotDO extends DurableObject {
     if (data.startsWith('ap_manage_')) {
       const apId = parseInt(data.split('_')[2], 10);
       await this.renderAutopostMenu(token, chatId, messageId, apId, cfg);
+      return;
+    }
+
+    if (data.startsWith('ap_channels_')) {
+      const apId = parseInt(data.split('_')[2], 10);
+      await this.renderAutopostChannelPicker(token, chatId, messageId, apId, cfg);
+      return;
+    }
+
+    if (data.startsWith('ap_ch_all_')) {
+      const apId = parseInt(data.split('_')[3], 10);
+      const ap = (cfg.auto_posts || []).find((a) => Number(a.id) === apId);
+      if (ap) {
+        ap.channels = [];
+        this.saveConfig(cfg);
+      }
+      await this.renderAutopostChannelPicker(token, chatId, messageId, apId, cfg);
+      return;
+    }
+
+    if (data.startsWith('ap_ch_tgl_')) {
+      const parts = data.split('_');
+      const apId = parseInt(parts[3], 10);
+      const chIdx = parseInt(parts[4], 10);
+      const ap = (cfg.auto_posts || []).find((a) => Number(a.id) === apId);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ap && ch) {
+        const current = (ap.channels || []).map((c) => String(c).trim());
+        const targetLow = String(ch.channel_id).trim().toLowerCase();
+        if (!current.length) {
+          ap.channels = [ch.channel_id];
+        } else if (current.some((c) => c.toLowerCase() === targetLow)) {
+          ap.channels = current.filter((c) => c.toLowerCase() !== targetLow);
+        } else {
+          ap.channels = [...current, ch.channel_id];
+        }
+        this.saveConfig(cfg);
+      }
+      await this.renderAutopostChannelPicker(token, chatId, messageId, apId, cfg);
       return;
     }
 
@@ -3242,20 +4568,24 @@ export class WingoBotDO extends DurableObject {
         await this.replyText(token, chatId, '⚠️ Koi recent replacement nahi mila.');
         return;
       }
-      const count = replaceInSavedConfigPosts(cfg, editSess.last_old, editSess.last_new);
+      const scopeIds = editSess.targetChannelIds || null;
+      const count = replaceInSavedConfigPosts(cfg, editSess.last_old, editSess.last_new, scopeIds);
       this.saveConfig(cfg);
-      await this.replyText(token, chatId, `✅ ${count} saved bot post(s) (Pre-Post / Auto-Posts) me bhi link update kar diya gaya!`);
+      const scopeMsg = scopeIds ? 'sirf is channel ke saved posts me' : 'saved bot posts (Pre-Post / Auto-Posts) me';
+      await this.replyText(token, chatId, `✅ ${count} ${scopeMsg} link update kar diya gaya!`);
       return;
     }
 
     if (data === 'ep_cancel') {
       delete sess.waitingState[String(userId)];
+      delete sess.waitingContext[String(userId)];
       delete sess.editSessions[String(userId)];
       this.saveAdminSessions(sess);
       await this.editMsgText(token, chatId, messageId, '✅ Edit session close kar diya gaya.');
       return;
     }
 
+    // --- PER-CHANNEL CALLBACKS ---
     if (data.startsWith('manage_ch_')) {
       const chIdx = parseInt(data.split('_')[2], 10);
       await this.renderChannelMenu(token, chatId, messageId, chIdx, cfg);
@@ -3264,7 +4594,7 @@ export class WingoBotDO extends DurableObject {
 
     if (data.startsWith('ch_action_toggle_')) {
       const chIdx = parseInt(data.split('_')[3], 10);
-      if (chIdx < (cfg.channels || []).length) {
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
         cfg.channels[chIdx].is_active = cfg.channels[chIdx].is_active === false;
         this.saveConfig(cfg);
         await this.renderChannelMenu(token, chatId, messageId, chIdx, cfg);
@@ -3274,7 +4604,7 @@ export class WingoBotDO extends DurableObject {
 
     if (data.startsWith('ch_action_run_')) {
       const chIdx = parseInt(data.split('_')[3], 10);
-      if (chIdx < (cfg.channels || []).length) {
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
         const ch = cfg.channels[chIdx];
         const eff = getEffectiveChannelSettings(ch, cfg);
         const started = await this.startChannelSession(ch, cfg);
@@ -3295,7 +4625,7 @@ export class WingoBotDO extends DurableObject {
 
     if (data.startsWith('ch_action_random_')) {
       const chIdx = parseInt(data.split('_')[3], 10);
-      if (chIdx < (cfg.channels || []).length) {
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
         const ch = cfg.channels[chIdx];
         const eff = getEffectiveChannelSettings(ch, cfg);
         ch.random_round_mode = !eff.randomRoundMode;
@@ -3309,11 +4639,31 @@ export class WingoBotDO extends DurableObject {
       const chIdx = parseInt(data.split('_')[3], 10);
       const ch = (cfg.channels || [])[chIdx];
       if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_round';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
         await this.replyText(
           token,
           chatId,
-          `🎯 **Round Number Badlna:**\n\nCommand likhein:\n\`/setround ${ch.channel_id} <new_round>\`\n\nExample: \`/setround ${ch.channel_id} 655\``,
-          { parse_mode: 'Markdown' }
+          `🎯 <b>${escapeHtml(ch.name)}</b> ke liye naya <b>Round Number</b> bhejein (e.g. <code>655</code>):\n<i>(Sirf isi channel ka round badlega. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_action_game_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_gametitle';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎮 <b>${escapeHtml(ch.name)}</b> ke liye naya <b>Game Title</b> bhejein (e.g. <code>WINGO 1 MIN</code> ya <code>SHREEWIN 30S</code>):\n<i>(Sirf isi channel me change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
         );
       }
       return;
@@ -3327,12 +4677,17 @@ export class WingoBotDO extends DurableObject {
           token,
           chatId,
           messageId,
-          `🎲 **Select Win Rate for:** \`${ch.name}\`\nKripya niche diye options me se choose karein ya command se set karein:\n\`/setwinrate ${ch.channel_id} 85\``,
+          `🎲 <b>Win Rate Settings:</b> ${escapeHtml(ch.name)}\n<i>Sirf isi channel ke liye rate chunein:</i>`,
           {
-            parse_mode: 'Markdown',
+            parse_mode: 'HTML',
             reply_markup: {
               inline_keyboard: [
-                [70, 75, 80, 85, 90].map((p) => ({ text: `${p}%`, callback_data: `ch_set_wr_${chIdx}_${p}` })),
+                [60, 70, 75, 80].map((p) => ({ text: `${p}%`, callback_data: `ch_set_wr_${chIdx}_${p}` })),
+                [85, 90, 95, 100].map((p) => ({ text: `${p}%`, callback_data: `ch_set_wr_${chIdx}_${p}` })),
+                [
+                  { text: '✏️ Custom %', callback_data: `ch_wr_cust_${chIdx}` },
+                  { text: '🌐 Use Global', callback_data: `ch_wr_gl_${chIdx}` }
+                ],
                 [{ text: '🔙 Back to Channel', callback_data: `manage_ch_${chIdx}` }]
               ]
             }
@@ -3342,11 +4697,38 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
+    if (data.startsWith('ch_wr_cust_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_winrate';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎲 <b>${escapeHtml(ch.name)}</b> ka custom Win Rate % (10–100) bhejein (e.g. <code>82</code>). (/cancel)`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_wr_gl_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].win_rate;
+        this.saveConfig(cfg);
+        await this.renderChannelMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+
     if (data.startsWith('ch_set_wr_')) {
       const parts = data.split('_');
       const chIdx = parseInt(parts[3], 10);
       const pct = parseInt(parts[4], 10);
-      if (chIdx < (cfg.channels || []).length) {
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
         cfg.channels[chIdx].win_rate = pct / 100.0;
         this.saveConfig(cfg);
         await this.renderChannelMenu(token, chatId, messageId, chIdx, cfg);
@@ -3354,16 +4736,369 @@ export class WingoBotDO extends DurableObject {
       return;
     }
 
-    if (data.startsWith('ch_action_game_')) {
+    // Channel Pre-Post submenu
+    if (data.startsWith('ch_action_pre_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await this.renderChannelPrePostMenu(token, chatId, messageId, chIdx, cfg);
+      return;
+    }
+    if (data.startsWith('ch_pre_set_')) {
       const chIdx = parseInt(data.split('_')[3], 10);
       const ch = (cfg.channels || [])[chIdx];
       if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_prepost';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
         await this.replyText(
           token,
           chatId,
-          `🎮 **Game Title Badlna:**\n\nCommand likhein:\n\`/setgametitle ${ch.channel_id} <title>\`\n\nExample:\n\`/setgametitle ${ch.channel_id} WINGO 1 MIN\``,
-          { parse_mode: 'Markdown' }
+          `📢 <b>${escapeHtml(ch.name)}</b> ke liye apna <b>Custom Pre-Post</b> (Text, Photo, Video, Sticker ya Forward) yahan bhejein:\n<i>(Sirf isi channel par change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
         );
+      }
+      return;
+    }
+    if (data.startsWith('ch_pre_prev_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await this.replyText(token, chatId, `👀 <b>${escapeHtml(ch.name)} Pre-Post Preview:</b>`, { parse_mode: 'HTML' });
+        await sendCustomPost(token, chatId, eff.prePost);
+      }
+      return;
+    }
+    if (data.startsWith('ch_pre_send_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await sendCustomPost(token, ch.channel_id, eff.prePost, (c, m, u) => this.recordTrackedPost(c, m, u));
+        await this.replyText(token, chatId, `📢 Pre-Post sirf <b>${escapeHtml(ch.name)}</b> me bhej diya gaya!`, { parse_mode: 'HTML' });
+      }
+      return;
+    }
+    if (data.startsWith('ch_pre_rst_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].pre_post;
+        this.saveConfig(cfg);
+        await this.renderChannelPrePostMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+
+    // Channel End-Post submenu
+    if (data.startsWith('ch_action_post_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await this.renderChannelPostPostMenu(token, chatId, messageId, chIdx, cfg);
+      return;
+    }
+    if (data.startsWith('ch_end_set_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_postpost';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🏁 <b>${escapeHtml(ch.name)}</b> ke liye apna <b>Custom End-Post</b> (Text, Photo, Video, Sticker ya Forward) yahan bhejein:\n<i>(Sirf isi channel par change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+    if (data.startsWith('ch_end_prev_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await this.replyText(token, chatId, `👀 <b>${escapeHtml(ch.name)} End-Post Preview:</b>`, { parse_mode: 'HTML' });
+        await sendCustomPost(token, chatId, eff.postPost);
+      }
+      return;
+    }
+    if (data.startsWith('ch_end_send_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        await sendCustomPost(token, ch.channel_id, eff.postPost, (c, m, u) => this.recordTrackedPost(c, m, u));
+        await this.replyText(token, chatId, `🏁 End-Post sirf <b>${escapeHtml(ch.name)}</b> me bhej diya gaya!`, { parse_mode: 'HTML' });
+      }
+      return;
+    }
+    if (data.startsWith('ch_end_rst_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].post_post;
+        this.saveConfig(cfg);
+        await this.renderChannelPostPostMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+
+    // Channel Stickers submenu
+    if (data.startsWith('ch_action_stkw_') || data.startsWith('ch_action_stkl_')) {
+      const kind = data.startsWith('ch_action_stkw_') ? 'win' : 'loss';
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await this.renderChannelStickerMenu(token, chatId, messageId, chIdx, kind, cfg);
+      return;
+    }
+    if (data.startsWith('ch_stkw_set_') || data.startsWith('ch_stkl_set_')) {
+      const isWin = data.startsWith('ch_stkw_set_');
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = isWin ? 'waiting_ch_winsticker' : 'waiting_ch_losssticker';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🎨 <b>${escapeHtml(ch.name)}</b> ke liye apna <b>${isWin ? 'WIN 💚' : 'LOSS ❤️'} Sticker</b> yahan bhejein:\n<i>(Sirf isi channel me change hoga. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+    if (data.startsWith('ch_stkw_prev_') || data.startsWith('ch_stkl_prev_')) {
+      const isWin = data.startsWith('ch_stkw_prev_');
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        const eff = getEffectiveChannelSettings(ch, cfg);
+        const fid = isWin ? eff.stickers.win_sticker_id : eff.stickers.loss_sticker_id;
+        await this.replyText(token, chatId, `👀 <b>${escapeHtml(ch.name)} ${isWin ? 'WIN 💚' : 'LOSS ❤️'} Sticker:</b>`, { parse_mode: 'HTML' });
+        if (fid) await tgCall(token, 'sendSticker', { chat_id: chatId, sticker: fid });
+      }
+      return;
+    }
+    if (data.startsWith('ch_stkw_rst_') || data.startsWith('ch_stkl_rst_')) {
+      const isWin = data.startsWith('ch_stkw_rst_');
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        const ch = cfg.channels[chIdx];
+        if (ch.stickers) {
+          if (isWin) delete ch.stickers.win_sticker_id;
+          else delete ch.stickers.loss_sticker_id;
+          if (!ch.stickers.win_sticker_id && !ch.stickers.loss_sticker_id) delete ch.stickers;
+          this.saveConfig(cfg);
+        }
+        await this.renderChannelStickerMenu(token, chatId, messageId, chIdx, isWin ? 'win' : 'loss', cfg);
+      }
+      return;
+    }
+
+    // Channel Times submenu
+    if (data.startsWith('ch_action_times_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await this.renderChannelTimesMenu(token, chatId, messageId, chIdx, cfg);
+      return;
+    }
+    if (data.startsWith('ch_tm_set_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_times';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `⏰ <b>${escapeHtml(ch.name)}</b> ke liye Daily IST Timings (24-hr format) bhejein:\nExample: <code>11:00 16:00 23:00</code>\n<i>(Sirf isi channel ke times badlenge. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+    if (data.startsWith('ch_off_set_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_preoffset';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `⏱️ <b>${escapeHtml(ch.name)}</b> me Pre-Post session se kitne minutes pehle jaye?\nNumber bhejein (e.g. <code>30</code>, <code>15</code>, <code>10</code>) ya <code>global</code> likhein. (/cancel)`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+    if (data.startsWith('ch_tm_off_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        cfg.channels[chIdx].session_times = [];
+        this.saveConfig(cfg);
+        await this.renderChannelTimesMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_tm_rst_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].session_times;
+        delete cfg.channels[chIdx].pre_post_minutes_before;
+        this.saveConfig(cfg);
+        await this.renderChannelTimesMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+
+    // Channel Rounds, Wait, Pattern, Name submenu
+    if (data.startsWith('ch_action_adv_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      return;
+    }
+    if (data.startsWith('ch_rnds_gl_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].rounds_per_session;
+        this.saveConfig(cfg);
+        await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_rnds_cust_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_roundscount';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🔢 <b>${escapeHtml(ch.name)}</b> ke ek session me kitne rounds chalenge? (1–50, e.g. <code>6</code>). (/cancel)`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+    if (data.startsWith('ch_rnds_')) {
+      const parts = data.split('_');
+      const chIdx = parseInt(parts[2], 10);
+      const n = parseInt(parts[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length && !Number.isNaN(n)) {
+        cfg.channels[chIdx].rounds_per_session = n;
+        this.saveConfig(cfg);
+        await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_wait_gl_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length) {
+        delete cfg.channels[chIdx].interval_seconds;
+        this.saveConfig(cfg);
+        await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_wait_')) {
+      const parts = data.split('_');
+      const chIdx = parseInt(parts[2], 10);
+      const secs = parseInt(parts[3], 10);
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length && !Number.isNaN(secs)) {
+        cfg.channels[chIdx].interval_seconds = secs;
+        this.saveConfig(cfg);
+        await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_pat_')) {
+      const parts = data.split('_');
+      const chIdx = parseInt(parts[2], 10);
+      const mode = parts[3];
+      if (chIdx >= 0 && chIdx < (cfg.channels || []).length && mode) {
+        cfg.channels[chIdx].pattern_mode = mode;
+        this.saveConfig(cfg);
+        await this.renderChannelAdvMenu(token, chatId, messageId, chIdx, cfg);
+      }
+      return;
+    }
+    if (data.startsWith('ch_name_')) {
+      const chIdx = parseInt(data.split('_')[2], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.waitingState[String(userId)] = 'waiting_ch_name';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `📝 <b>${escapeHtml(ch.name)}</b> ka naya display name bhejein (bot menu me dikhne ke liye): (/cancel)`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_action_repl_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        sess.editSessions[String(userId)] = { targetChannelIds: [ch.channel_id] };
+        sess.waitingState[String(userId)] = 'waiting_ch_replacelink';
+        sess.waitingContext[String(userId)] = { channel_id: ch.channel_id };
+        this.saveAdminSessions(sess);
+        await this.replyText(
+          token,
+          chatId,
+          `🔗 <b>Link Replace (Sirf ${escapeHtml(ch.name)}):</b>\n\n` +
+          `<b>1st Link bhejein</b> (ya <code>old =&gt; new</code> ek saath bhejein):\n` +
+          `<i>(Sirf isi channel ke posts scan/update honge. Cancel: /cancel)</i>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_action_prev_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        await this.sendChannelPreview(token, chatId, ch, cfg);
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_action_del_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        await this.editMsgText(
+          token,
+          chatId,
+          messageId,
+          `🗑️ Kya aap sach me channel <b>${escapeHtml(ch.name)}</b> (<code>${escapeHtml(ch.channel_id)}</code>) ko bot list se hatana chahte hain?`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[
+                { text: '✅ Haan, Remove Karein', callback_data: `ch_del_yes_${chIdx}` },
+                { text: '❌ Nahi, Back', callback_data: `manage_ch_${chIdx}` }
+              ]]
+            }
+          }
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('ch_del_yes_')) {
+      const chIdx = parseInt(data.split('_')[3], 10);
+      const ch = (cfg.channels || [])[chIdx];
+      if (ch) {
+        cfg.channels.splice(chIdx, 1);
+        this.saveConfig(cfg);
+        await this.renderChannelsList(token, chatId, cfg, messageId);
       }
     }
   }
